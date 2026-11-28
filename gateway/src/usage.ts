@@ -9,6 +9,7 @@ import { summarizeLink, type Orchestrator } from './orchestrator.js';
 
 type TokenValues = { input: number; output: number; cachedRead: number; total: number };
 type ManualTokens = { input?: number; output?: number; cachedRead?: number };
+type ManualTokenReport = { input?: number; output?: number; cachedRead?: number; total: number };
 type Manual = { accountLabel?: string; plan?: string; credit?: string; note?: string; preferredUseCase?: string; usagePercent?: number; tokens?: ManualTokens; resetAt?: string };
 type RecordState = { manual: Manual; updatedAt: string | null };
 type Account = { loggedIn: boolean; fields: { label: string; value: string }[]; usage: DevinUsage | null; usageError: string | null; auth: { status: string; detail: string | null } };
@@ -18,6 +19,14 @@ const emptyTokens = (): TokenValues => ({ input: 0, output: 0, cachedRead: 0, to
 const tokenValues = (t: ManualTokens): TokenValues => {
   const input = t.input ?? 0, output = t.output ?? 0, cachedRead = t.cachedRead ?? 0;
   return { input, output, cachedRead, total: input + output };
+};
+/** Keep the editable manual counts sparse so a missing field stays distinct from an explicit zero. */
+const manualTokenReport = (t: ManualTokens): ManualTokenReport => {
+  const report: ManualTokenReport = { total: (t.input ?? 0) + (t.output ?? 0) };
+  if (t.input !== undefined) report.input = t.input;
+  if (t.output !== undefined) report.output = t.output;
+  if (t.cachedRead !== undefined) report.cachedRead = t.cachedRead;
+  return report;
 };
 const fields = { accountLabel: 120, plan: 80, credit: 200, note: 500, preferredUseCase: 120 } as const;
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -168,7 +177,7 @@ export class UsageCenter {
         auth: { status: h.auth.status, method: h.auth.method, checkedAt: h.auth.checkedAt, expiresAt: h.auth.expiresAt, detail: h.auth.detail },
         accountLabel: label ?? manual?.accountLabel ?? null, plan: plan ?? manual?.plan ?? null, usage, windows, reset,
         credit: manual?.credit ?? null, note: manual?.note ?? null, preferredUseCase: manual?.preferredUseCase ?? null,
-        manual: manual ? { accountLabel: manual.accountLabel ?? null, plan: manual.plan ?? null, credit: manual.credit ?? null, note: manual.note ?? null, preferredUseCase: manual.preferredUseCase ?? null, usagePercent: manual.usagePercent ?? null, tokens: manual.tokens ? tokenValues(manual.tokens) : null, resetAt: manual.resetAt ?? null } : null,
+        manual: manual ? { accountLabel: manual.accountLabel ?? null, plan: manual.plan ?? null, credit: manual.credit ?? null, note: manual.note ?? null, preferredUseCase: manual.preferredUseCase ?? null, usagePercent: manual.usagePercent ?? null, tokens: manual.tokens ? manualTokenReport(manual.tokens) : null, resetAt: manual.resetAt ?? null } : null,
         sources: { accountLabel: label ? 'official' : manual?.accountLabel ? 'manual' : 'none', plan: plan ? 'official' : manual?.plan ? 'manual' : 'none', usage: source, reset: reset?.source ?? 'none' },
         sessions: { count: ownSessions.length, running: ownSessions.filter((s) => s.status === 'running' || s.status === 'awaiting_permission').length, tokens: totals, lastUsedAt: ownSessions[0]?.updatedAt ?? null },
         delegations: { count: ownLinks.length, running: ownLinks.filter((l) => l.status === 'running').length, done: ownLinks.filter((l) => l.status === 'done').length, error: ownLinks.filter((l) => l.status === 'error').length, lastAt: ownLinks.length ? lastDelegationAt : null },

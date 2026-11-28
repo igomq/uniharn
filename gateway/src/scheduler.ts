@@ -156,6 +156,8 @@ export class Scheduler {
     const data = validate({ ...old, ...patch });
     this.validateDependencies(id, data.dependencyIds);
     const sameTarget = (['sessionId', 'workspaceId', 'harness', 'model', 'profile', 'team'] as const).every(key => data[key] === old[key]);
+    // The editor submits the whole form, so an unchanged schedule must not reset a release or a delayed run.
+    const scheduleChanged = JSON.stringify(data.schedule) !== JSON.stringify(old.schedule);
     const targetCwd = await this.options.checkTarget(data.sessionId, data.workspaceId, { ...data, targetCwd: sameTarget ? old.targetCwd : undefined });
     this.validateDependencies(id, data.dependencyIds);
     if (this.closed) throw new Error('Scheduler is closed');
@@ -164,7 +166,7 @@ export class Scheduler {
       Object.assign(t, data, { targetCwd: targetCwd || undefined });
       if (!sameTarget) delete t.executionSessionId;
       delete t.confirmedStep;
-      if (patch?.schedule !== undefined) t.nextRunAt = due(data.schedule, Date.now());
+      if (scheduleChanged) t.nextRunAt = due(data.schedule, Date.now());
       else if (t.condition === 'awaiting_confirmation') t.nextRunAt = Date.now();
       t.status = t.nextRunAt !== null && t.nextRunAt > Date.now() ? 'scheduled' : 'pending';
       t.condition = t.nextRunAt === null ? 'manual_hold' : null;

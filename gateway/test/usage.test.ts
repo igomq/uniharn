@@ -29,7 +29,7 @@ test('manual patches merge, clear, validate and survive restart; reset removes a
     assert.equal(entry.manual?.plan, null);
     assert.equal(entry.manual?.note, 'keep');
     assert.equal(entry.manual?.resetAt, '2030-01-01T00:00:00.000Z');
-    assert.deepEqual(entry.manual?.tokens, { input: 0, output: 3, cachedRead: 2, total: 3 });
+    assert.deepEqual(entry.manual?.tokens, { output: 3, cachedRead: 2, total: 3 });
     assert.equal(entry.usage.percent, 0);
     assert.equal(statSync(join(s.dir, 'usage.json')).mode & 0o777, 0o600);
     const before = readFileSync(join(s.dir, 'usage.json'), 'utf8');
@@ -43,6 +43,22 @@ test('manual patches merge, clear, validate and survive restart; reset removes a
     assert.equal((await center.report()).harnesses[1].manual, null);
     center.update('alpha', { note: 'again' }, false);
     center.update('alpha', undefined, true);
+    assert.equal((await s.center().report()).harnesses[1].manual, null);
+  } finally { s.cleanup(); }
+});
+
+test('the editable manual report keeps explicit zero counts and omits cleared ones', async () => {
+  const s = setup();
+  try {
+    const center = s.center();
+    const tokens = async () => (await s.center().report()).harnesses[1].manual?.tokens;
+    center.update('alpha', { tokens: { input: 0 } }, false);
+    assert.deepEqual(await tokens(), { input: 0, total: 0 });
+    center.update('alpha', { tokens: { output: 4, cachedRead: '' } }, false);
+    assert.deepEqual(await tokens(), { input: 0, output: 4, total: 4 });
+    center.update('alpha', { tokens: { input: '' } }, false);
+    assert.deepEqual(await tokens(), { output: 4, total: 4 });
+    center.update('alpha', { tokens: { output: null } }, false);
     assert.equal((await s.center().report()).harnesses[1].manual, null);
   } finally { s.cleanup(); }
 });
@@ -183,7 +199,7 @@ test('nested manual token edits persist independently for each harness', async (
   try {
     let center = s.center();
     center.update('devin', { tokens: { input: 8, output: 9, cachedRead: 4 } }, false);
-    const check = async (tokens: { input: number; output: number; cachedRead: number; total: number } | null, cleared = false) => {
+    const check = async (tokens: { input: number; output: number; cachedRead: number; total: number } | null, manual: { [key: string]: number } | null = tokens, cleared = false) => {
       center = s.center();
       const [devin, alpha] = (await center.report()).harnesses;
       assert.deepEqual(devin.manual?.tokens, { input: 8, output: 9, cachedRead: 4, total: 17 });
@@ -191,7 +207,7 @@ test('nested manual token edits persist independently for each harness', async (
       if (cleared) assert.equal(alpha.manual, null);
       else {
         assert.equal(alpha.manual?.note, 'keep');
-        assert.deepEqual(alpha.manual.tokens, tokens);
+        assert.deepEqual(alpha.manual.tokens, manual);
       }
     };
     center.update('alpha', { note: 'keep', tokens: { input: 12, output: 5, cachedRead: 7 } }, false);
@@ -199,7 +215,7 @@ test('nested manual token edits persist independently for each harness', async (
     center.update('alpha', { tokens: { output: 11 } }, false);
     await check({ input: 12, output: 11, cachedRead: 7, total: 23 });
     center.update('alpha', { tokens: { input: null, cachedRead: '' } }, false);
-    await check({ input: 0, output: 11, cachedRead: 0, total: 11 });
+    await check({ input: 0, output: 11, cachedRead: 0, total: 11 }, { output: 11, total: 11 });
     center.update('alpha', { tokens: { output: '' } }, false);
     await check(null);
     for (const clear of [null, '']) {
@@ -210,7 +226,7 @@ test('nested manual token edits persist independently for each harness', async (
     for (const reset of [false, true]) {
       center.update('alpha', { tokens: { input: 1 } }, false);
       center.update('alpha', reset ? undefined : null, reset);
-      await check(null, true);
+      await check(null, null, true);
     }
   } finally { s.cleanup(); }
 });

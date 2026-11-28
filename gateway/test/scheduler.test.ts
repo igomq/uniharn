@@ -43,6 +43,33 @@ test('RPC, dependency validation, failure blocking and manual release', async ()
   } finally { rpc.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('editing a released task keeps its release unless the schedule changes', async () => {
+  const dir = fixture(); const calls: string[] = [];
+  const s = new Scheduler(dir, { checkTarget: () => {}, executor: async task => { calls.push(task.title); } });
+  try {
+    const build = await s.create(input({ title: 'build', schedule: { type: 'manual' } }));
+    const report = await s.create(input({ title: 'report', dependencyIds: [build.id], schedule: { type: 'manual' } }));
+    const released = s.release(report.id);
+    assert.notEqual(released.nextRunAt, null);
+
+    const edited = await s.update(report.id, { title: 'nightly report', schedule: { type: 'manual' } });
+    assert.equal(edited.title, 'nightly report');
+    assert.notEqual(edited.condition, 'manual_hold');
+    assert.equal(edited.status, 'pending');
+    assert.notEqual(edited.nextRunAt, null);
+
+    s.start();
+    s.release(build.id);
+    await wait(() => s.get(report.id).status === 'done');
+    assert.deepEqual(calls, ['build', 'nightly report']);
+
+    const delayed = await s.create(input({ title: 'delayed', schedule: { type: 'delay', delayMs: 60_000 } }));
+    const held = await s.update(delayed.id, { schedule: { type: 'manual' } });
+    assert.equal(held.condition, 'manual_hold');
+    assert.equal(held.nextRunAt, null);
+  } finally { s.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('chains run after success, confirmation, bounded retry and persistence', async () => {
   const dir = fixture(); let attempts = 0; const calls: string[] = [];
   const opts = { checkTarget: () => {}, executor: async (task: any) => { calls.push(task.title); if (task.title === 'first' && ++attempts === 1) throw Error('temporary'); } };
@@ -514,6 +541,7 @@ test('authenticated scheduler RPCs enforce roots and report one terminal queue n
     const notifications = (await request('notifications.list')).result.notifications;
     const terminal = notifications.filter((row: any) => ['task_completed', 'execution_failed'].includes(row.type));
     assert.equal(terminal.length, 2);
+    for (const row of terminal) assert.equal(row.route, '#/tasks?session=' + encodeURIComponent(session.sessionId));
     assert.ok(terminal.some((row: any) => row.dedupKey.startsWith(`scheduler:${scheduled[0]}:completed:`) && row.safeBody === 'A scheduled task finished.'));
     assert.ok(terminal.some((row: any) => row.dedupKey.startsWith(`scheduler:${scheduled[1]}:failed:`) && row.body.includes('refusal')));
   } finally { ws?.terminate(); await server.close(); rmSync(dir, { recursive: true, force: true }); }
@@ -599,6 +627,18 @@ test('authenticated scheduler RPCs create sessions for profile, workspace and te
     assert.ok(teamTask.executionSessionId);
     assert.ok(teamTask.logs.some((log: any) => log.event === 'role_completed' && log.message?.startsWith('Reviewer:')));
 
+    const confirmId = (await request('scheduler.create', {
+      task: { title: 'Confirm first', sessionId: null, profile: profile.id, steps: [{ prompt: 'confirm before session', requiresConfirmation: true }], schedule: { type: 'immediate' } },
+    })).result.task.id;
+    let awaiting: any;
+    const confirmDeadline = Date.now() + 3000;
+    do {
+      awaiting = (await request('scheduler.list')).result.tasks.find((row: any) => row.id === confirmId);
+      if (awaiting?.condition === 'awaiting_confirmation') break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    } while (Date.now() < confirmDeadline);
+    assert.equal(awaiting?.condition, 'awaiting_confirmation');
+
     const workspaces = (await request('workspaces.list')).result.workspaces;
     const attached = workspaces.flatMap((workspace: any) => workspace.sessions);
     assert.ok(attached.some((row: any) => row.sessionId === profileTask.executionSessionId));
@@ -608,7 +648,12 @@ test('authenticated scheduler RPCs create sessions for profile, workspace and te
     const terminal = notifications.filter((row: any) => ['task_completed', 'execution_failed'].includes(row.type));
     assert.equal(terminal.length, 3);
     assert.ok(terminal.some((row: any) => row.dedupKey.startsWith(`scheduler:${profileId}:completed:`)
-      && row.sessionId === profileTask.executionSessionId));
+      && row.sessionId === profileTask.executionSessionId
+      && row.route === '#/tasks?session=' + encodeURIComponent(profileTask.executionSessionId)));
+    const confirmation = notifications.find((row: any) => row.dedupKey.startsWith(`scheduler:${confirmId}:awaiting_confirmation:`));
+    assert.equal(confirmation?.sessionId, null);
+    assert.equal(confirmation?.route, '#/tasks');
+    await request('scheduler.cancel', { taskId: confirmId });
   } finally { ws?.terminate(); await server.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

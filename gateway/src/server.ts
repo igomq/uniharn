@@ -322,11 +322,13 @@ export function createGatewayServer(input: Config) {
     if (!['completed', 'failed', 'awaiting_confirmation', 'interrupted', 'dependency_failed'].includes(event)) return;
     const type = event === 'completed' ? 'task_completed' : event === 'failed' ? 'execution_failed' : 'attention_needed';
     const detail = task.logs.at(-1)?.message;
+    const taskSessionId = task.sessionId ?? task.executionSessionId ?? null;
     notifications.notify({
       type, title: `Scheduled task ${event.replaceAll('_', ' ')}`,
       body: safeMessage(detail ? `${task.title}\n${detail}` : task.title),
       safeBody: event === 'completed' ? 'A scheduled task finished.' : event === 'failed' ? 'A scheduled task failed.' : 'A scheduled task needs your attention.',
-      sessionId: task.sessionId ?? task.executionSessionId ?? null,
+      sessionId: taskSessionId,
+      route: '#/tasks' + (taskSessionId ? '?session=' + encodeURIComponent(taskSessionId) : ''),
       dedupKey: `scheduler:${task.id}:${event}:${task.currentStep}:${task.updatedAt}`,
     });
   }, { profiles, teams, orchestrator });
