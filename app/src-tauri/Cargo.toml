@@ -1,6 +1,6 @@
 [package]
 name = "uniharn"
-version = "0.4.6"
+version = "0.5.0"
 description = "uniharn — open-source multi-harness coding agent platform"
 authors = ["GomQ"]
 license = "MIT"
