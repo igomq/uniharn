@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { draftFromTask, draftProblem, emptyDraft, logLabel, newSessionTarget, normalizeTask, taskInput, taskSessionId } from '../src/lib/scheduler.ts';
-import type { Profile, Team } from '../src/lib/operations.ts';
+import { draftFromTask, draftProblem, emptyDraft, logLabel, newSessionTarget, normalizeTask, taskActions, taskInput, taskPatch, taskSessionId } from '../src/lib/scheduler.ts';
+import { teamInput, type Profile, type Team } from '../src/lib/operations.ts';
 
 const NOW = Date.UTC(2026, 10, 28, 12);
 const profiles: Profile[] = [{ id: 'p1', name: 'App', cwd: '/repo/app', harnessId: 'codex' }];
@@ -116,4 +116,31 @@ test('an existing-session task keeps sending the session and its harness', () =>
   assert.equal(input.harness, 'codex');
   // Cleared so switching a task from a new session to an existing one drops the stale workspace on update.
   assert.equal(input.workspaceId, null);
+});
+
+test('edit is offered only before the first step runs', () => {
+  assert.equal(taskActions(normalizeTask(raw())).edit, true);
+  assert.equal(taskActions(normalizeTask(raw({ condition: 'awaiting_confirmation', currentStep: 1 }))).edit, false);
+  assert.equal(taskActions(normalizeTask(raw({ status: 'scheduled', attempts: 1, nextRunAt: NOW }))).edit, false);
+  assert.equal(taskActions(normalizeTask(raw({ condition: 'interrupted' }))).edit, false);
+  assert.equal(taskActions(normalizeTask(raw({ status: 'running' }))).edit, false);
+});
+
+test('editing a released Hold task leaves its unchanged schedule out of the patch', () => {
+  const released = normalizeTask(raw({ condition: null, nextRunAt: NOW, dependencyIds: ['build'] }));
+  const draft = draftFromTask(released, NOW);
+  draft.title = 'Nightly report';
+  const patch = taskPatch(released, taskInput(draft, null));
+  assert.equal(patch.title, 'Nightly report');
+  assert.equal('schedule' in patch, false);
+
+  draft.when = 'delay';
+  draft.delayMinutes = 5;
+  assert.deepEqual(taskPatch(released, taskInput(draft, null)).schedule, { type: 'delay', delayMs: 300000 });
+});
+
+test('a team role on the Default model is saved as null so it inherits the profile model', () => {
+  const input = teamInput({ name: 'Pair', profileId: 'p1', roles: [{ name: 'Reviewer', harnessId: 'claude', model: ' ', mode: null, effort: null, instruction: '' }, { name: 'Builder', harnessId: 'codex', model: 'gpt-5' }] });
+  assert.equal(input.roles[0].model, null);
+  assert.equal(input.roles[1].model, 'gpt-5');
 });

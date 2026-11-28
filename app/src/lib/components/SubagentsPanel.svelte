@@ -111,7 +111,7 @@
     if (!request || retrying) return;
     retrying = e.childSessionId;
     try {
-      await rpc('orchestration.delegate', request);
+      await rpc('orchestration.retry', request);
       toast(`Retrying on ${harnessName(e.harnessId)}`, 'info');
       if (selectedId === e.childSessionId) await closeEntry();
     } catch (err) {

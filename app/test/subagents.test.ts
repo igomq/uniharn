@@ -70,15 +70,8 @@ test('linkOf finds the delegation behind a row and ignores native children', () 
   assert.equal(linkOf({ ...linkEntry(links[0]), kind: 'native' }, links), undefined);
 });
 
-test('retry repeats the task on the same harness, model and worktree setting', () => {
-  assert.deepEqual(retryRequest(linkEntry(link({ worktree: '/repo/.uniharn/worktrees/l1', status: 'error' }))), {
-    id: 'p',
-    harnessId: 'codex',
-    task: 'Fix the tests\nDetails follow',
-    worktree: true,
-    model: 'gpt-5',
-  });
-  assert.equal(retryRequest(linkEntry(link({ model: null })))?.model, null);
+test('retry asks the gateway to replay the saved delegation by link id', () => {
+  assert.deepEqual(retryRequest(linkEntry(link({ id: 'l7', worktree: '/repo/.uniharn/worktrees/l7', status: 'error' }))), { linkId: 'l7' });
+  assert.deepEqual(retryRequest({ ...linkEntry(link()), task: null }), { linkId: 'l1' });
   assert.equal(retryRequest({ ...linkEntry(link()), kind: 'native' }), null);
-  assert.equal(retryRequest({ ...linkEntry(link()), task: null }), null);
 });

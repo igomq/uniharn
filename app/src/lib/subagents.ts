@@ -74,10 +74,11 @@ export function subagentSummary(entry: SubagentEntry, link: SessionLink | undefi
 }
 
 /**
- * `orchestration.delegate` parameters that run a delegated subagent's task again on the same harness, model and
- * isolation. Native harness children are started by their harness, so they cannot be retried from here.
+ * `orchestration.retry` parameters for a delegated subagent. The gateway replays the delegation it saved, so a
+ * team role keeps its instruction, mode, effort and model. Native harness children are started by their harness,
+ * so they cannot be retried from here.
  */
 export function retryRequest(entry: SubagentEntry) {
-  if (entry.kind !== 'delegate' || !entry.task) return null;
-  return { id: entry.parentSessionId, harnessId: entry.harnessId, task: entry.task, worktree: !!entry.worktree, model: entry.model };
+  if (entry.kind !== 'delegate') return null;
+  return { linkId: entry.id };
 }

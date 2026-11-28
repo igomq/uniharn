@@ -176,7 +176,10 @@ export function blankRole(harnessId: string): TeamRole {
   return { name: '', harnessId, model: null, mode: null, effort: null, instruction: '' };
 }
 
-/** The gateway input for a team form: trimmed text, blank options as null, no default folder when empty. */
+/**
+ * The gateway input for a team form: trimmed text, blank options as null, no default folder when empty. A role
+ * left on the Default model is saved as null, which the gateway launches with the profile's subagent model.
+ */
 export function teamInput(team: { name: string; cwd?: string; profileId?: string | null; roles: TeamRole[] }): TeamInput {
   const orNull = (value: string | null | undefined) => value?.trim() || null;
   return {

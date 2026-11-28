@@ -204,7 +204,8 @@ export function progressText(task: Task, now = Date.now()) {
 export function taskActions(task: Task) {
   const waiting = task.status === 'pending' || task.status === 'scheduled';
   return {
-    edit: waiting,
+    // The gateway refuses edits once a step has run or a run was interrupted.
+    edit: waiting && task.currentStep === 0 && task.attempts === 0 && task.condition !== 'interrupted',
     cancel: waiting || task.status === 'running',
     remove: task.status !== 'running',
     release: task.condition === 'manual_hold' || task.condition === 'interrupted',
@@ -403,4 +404,13 @@ export function taskInput(draft: TaskDraft, sessionHarness: string | null) {
     maxAttempts: draft.maxAttempts,
     retryDelayMs: Math.round(draft.retryDelaySeconds * 1000)
   };
+}
+
+/**
+ * The `scheduler.update` patch for an edited task. An unchanged schedule is left out because the gateway restarts
+ * the schedule whenever one is sent, which would put a released Hold task back on hold.
+ */
+export function taskPatch(task: Task, input: ReturnType<typeof taskInput>) {
+  const { schedule, ...rest } = input;
+  return JSON.stringify(schedule) === JSON.stringify(task.schedule) ? rest : input;
 }

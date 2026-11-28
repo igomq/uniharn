@@ -138,7 +138,7 @@
         teamId: t.id,
         task: startForm.task.trim(),
         cwd: startForm.cwd.trim(),
-        profileId: startForm.profileId || undefined,
+        profileId: startForm.profileId || null,
         sessionId: startForm.sessionId || undefined
       })) as SessionLink[];
       startOpen = false;

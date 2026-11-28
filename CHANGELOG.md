@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-28
+
+### Added
+
+- Project profiles save a folder with its harness, model, subagent model, standing instructions, default branch, Git workflow notes, common commands and an environment variable allowlist, and can be bound to a workspace. Start a session from a profile next to **New session** or from the Profiles screen.
+- Teams are sets of roles that work on one task at the same time, each with its own name, harness, model, reasoning effort, mode and instruction. Starting a team with a task, a folder and an optional profile runs every role as a delegated session, shown as subagents of a parent session or as ordinary sessions without one. A role left on the **Default** model uses the profile's subagent model, and picking **None** when starting a team leaves out the team's saved profile.
+- Scheduled tasks send one or more prompts right away, after a delay, at a set time or when released from hold. A task runs in an existing session or in a new session started from a profile, a team or a workspace, can wait for other tasks, can pause a step for confirmation, retries with a delay and can delegate a step to every role of a team. A scheduled team task's model applies to its parent session, and each role keeps its own model.
+- The Tasks screen filters by **Active**, **Needs you** and **Finished**, shows each task's steps, dependencies and log, and offers edit until the first step runs. The chat toolbar's **Tasks** button and scheduled task notifications open the tasks for that session. Saving an edit without changing **Start** keeps a released task released.
+- The Usage screen shows each harness's official quota and reset time where reported, its account, plan and credit, and the session and delegation totals the gateway counted. Values the harness does not report can be entered by hand, and a token count left empty stays unset, so clearing the last one returns to the session totals.
+
+### Changed
+
+- Subagent controls stay above the chat composer.
+
+### Fixed
+
+- Retrying a failed delegated subagent replays the delegation the gateway saved, so a team role keeps its instruction, mode, effort and model.
+
 ## [0.4.6] - 2026-11-25
 
 ### Added

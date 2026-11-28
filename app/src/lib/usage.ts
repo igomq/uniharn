@@ -28,7 +28,8 @@ export interface ManualUsage {
   note: string | null;
   preferredUseCase: string | null;
   usagePercent: number | null;
-  tokens: UsageTokens | null;
+  /** Only the counts the user entered; a missing count is unset, which differs from an entered zero. */
+  tokens: { input?: number | null; output?: number | null; cachedRead?: number | null; total?: number } | null;
   resetAt: string | null;
 }
 export interface HarnessUsage {
@@ -86,6 +87,7 @@ function localInput(iso: string | null) {
 
 export function manualForm(manual: ManualUsage | null): ManualForm {
   const tokens = manual?.tokens;
+  const count = (value: number | null | undefined) => (value == null ? '' : String(value));
   return {
     accountLabel: manual?.accountLabel ?? '',
     plan: manual?.plan ?? '',
@@ -93,9 +95,9 @@ export function manualForm(manual: ManualUsage | null): ManualForm {
     note: manual?.note ?? '',
     preferredUseCase: manual?.preferredUseCase ?? '',
     usagePercent: manual?.usagePercent == null ? '' : String(manual.usagePercent),
-    input: tokens ? String(tokens.input) : '',
-    output: tokens ? String(tokens.output) : '',
-    cachedRead: tokens ? String(tokens.cachedRead) : '',
+    input: count(tokens?.input),
+    output: count(tokens?.output),
+    cachedRead: count(tokens?.cachedRead),
     resetAt: localInput(manual?.resetAt ?? null)
   };
 }

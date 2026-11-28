@@ -534,6 +534,12 @@ const calls: Record<string, (p: Json) => Promise<Json>> = {
   'session.handoff': async (p) => (await request('session.handoff', { ...sid(p), harnessId: p.harnessId, instruction: p.instruction })).link,
   'orchestration.delegate': async (p) =>
     (await request('orchestration.delegate', { ...sid(p), harnessId: p.harnessId, task: p.task, worktree: !!p.worktree, includeContext: !!p.includeContext, model: p.model === undefined ? undefined : p.model || null })).link,
+  // The gateway starts the saved delegation again with its original launch settings.
+  'orchestration.retry': async (p) => {
+    const link = (await request('orchestration.retry', { linkId: p.linkId })).link as SessionLink;
+    upsertLink(link);
+    return link;
+  },
   'subagents.setDefault': async (p) => {
     const r = await request('subagents.setDefault', { harnessId: p.harnessId, model: p.model ?? null });
     app.subagentSettings = r.subagents;
@@ -590,12 +596,13 @@ const calls: Record<string, (p: Json) => Promise<Json>> = {
     return r;
   },
   // Each role becomes a delegated session; without a parent session they are listed like any other session.
+  // An omitted profile starts with the team's saved one; an empty or null profile starts with none.
   'teams.start': async (p) => {
     const r = await request('teams.start', {
       teamId: p.teamId,
       task: p.task,
       ...(p.cwd ? { cwd: p.cwd } : {}),
-      ...(p.profileId ? { profileId: p.profileId } : {}),
+      ...(p.profileId !== undefined ? { profileId: p.profileId || null } : {}),
       ...(p.sessionId ? { sessionId: p.sessionId } : {})
     });
     const links = r.links as SessionLink[];

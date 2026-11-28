@@ -23,6 +23,7 @@
     sortTasks,
     taskActions,
     taskInput,
+    taskPatch,
     taskSessionId,
     type Task,
     type TaskDraft,
@@ -196,7 +197,8 @@
     saving = true;
     editError = null;
     try {
-      if (editingId) await rpc('scheduler.update', { taskId: editingId, patch: input });
+      const editing = editingId ? all.find((t) => t.id === editingId) : null;
+      if (editing) await rpc('scheduler.update', { taskId: editing.id, patch: taskPatch(editing, input) });
       else await rpc('scheduler.create', { task: input });
       editOpen = false;
       toast(editingId ? 'Task saved' : 'Task scheduled');
