@@ -11,7 +11,7 @@ import type { Config } from './config.js';
 import type { HarnessRegistry } from './harnesses/registry.js';
 import { isPublicBindHost, isRunningAsRoot, redactSecrets } from './security.js';
 
-export const VERSION = '0.4.6';
+export const VERSION = '0.5.0';
 
 /** Changes whenever the gateway code on disk is rebuilt or reinstalled. */
 export function installedBuild(): string | null {
