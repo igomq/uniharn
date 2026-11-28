@@ -9,15 +9,20 @@ export type SchedulerStatus = 'pending' | 'scheduled' | 'running' | 'done' | 'fa
 export type SchedulerCondition = 'manual_hold' | 'awaiting_confirmation' | 'interrupted' | 'dependency_wait' | 'dependency_failed' | null;
 export interface SchedulerLog { at: number; event: string; step: number; message?: string }
 export interface SchedulerTask {
-  id: string; title: string; sessionId: string; workspaceId?: string; harness?: string; model?: string; profile?: string; team?: string; dependencyIds: string[]; condition: SchedulerCondition; steps: SchedulerStep[]; schedule: Schedule;
+  id: string; title: string; sessionId: string | null; workspaceId?: string; harness?: string; model?: string; profile?: string; team?: string; dependencyIds: string[]; condition: SchedulerCondition; steps: SchedulerStep[]; schedule: Schedule;
   maxAttempts: number; retryDelayMs: number; status: SchedulerStatus; currentStep: number; attempts: number;
   confirmedStep?: number;
   targetCwd?: string;
+  executionSessionId?: string;
   nextRunAt: number | null; createdAt: number; updatedAt: number; logs: SchedulerLog[];
 }
+interface SchedulerExecution {
+  log: (event: string, message: string) => void;
+  bindSession: (sessionId: string) => void;
+}
 export interface SchedulerOptions {
-  executor: (task: SchedulerTask, step: SchedulerStep, signal: AbortSignal, log: (event: string, message: string) => void) => Promise<void>;
-  checkTarget: (sessionId: string, workspaceId?: string, target?: Pick<SchedulerTask, 'harness' | 'model' | 'profile' | 'team' | 'targetCwd'>) => Promise<string | void> | string | void;
+  executor: (task: SchedulerTask, step: SchedulerStep, signal: AbortSignal, execution: SchedulerExecution) => Promise<void>;
+  checkTarget: (sessionId: string | null, workspaceId?: string, target?: Pick<SchedulerTask, 'harness' | 'model' | 'profile' | 'team' | 'targetCwd' | 'executionSessionId'>) => Promise<string | void> | string | void;
   notify?: (task: SchedulerTask, event: string) => Promise<void> | void;
   sanitizeLog?: (message: string) => string;
 }
@@ -35,9 +40,12 @@ function integer(v: unknown, name: string, min: number, max: number): number {
 function validate(input: any) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Task input is required');
   const title = str(input.title, 'title');
-  const sessionId = str(input.sessionId, 'sessionId');
+  const sessionId = input.sessionId == null ? null : str(input.sessionId, 'sessionId');
   const workspaceId = input.workspaceId == null ? undefined : str(input.workspaceId, 'workspaceId');
   const target = Object.fromEntries(['harness', 'model', 'profile', 'team'].map(key => [key, input[key] == null ? undefined : str(input[key], key)])) as Pick<SchedulerTask, 'harness' | 'model' | 'profile' | 'team'>;
+  if (!sessionId && !target.profile && !target.team && (!workspaceId || !target.harness || !target.model)) {
+    throw new Error('A session, profile, team, or workspace with harness and model is required');
+  }
   if (input.dependencyIds !== undefined && (!Array.isArray(input.dependencyIds) || input.dependencyIds.length > 50)) throw new Error('Invalid dependencyIds');
   const dependencyIds = (input.dependencyIds ?? []).map((v: unknown) => str(v, 'dependencyId'));
   if (new Set(dependencyIds).size !== dependencyIds.length) throw new Error('Duplicate dependency');
@@ -68,7 +76,7 @@ export class Scheduler {
   private timer?: NodeJS.Timeout;
   private started = false;
   private closed = false;
-  private active = new Map<string, { controller: AbortController; sessionId: string }>();
+  private active = new Map<string, { controller: AbortController; sessionId: string | null }>();
   constructor(dataDir: string, private readonly options: SchedulerOptions) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.path = join(dataDir, 'scheduler.json');
@@ -77,7 +85,9 @@ export class Scheduler {
       if (!Array.isArray(raw)) throw new Error('Invalid scheduler store');
       this.tasks = raw as SchedulerTask[];
       for (const task of this.tasks) {
-        validate(task);
+        const { sessionId } = validate(task);
+        task.sessionId = sessionId;
+        if (task.executionSessionId !== undefined) str(task.executionSessionId, 'executionSessionId');
         if (!task.id || !Array.isArray(task.logs) || !['pending', 'scheduled', 'running', 'done', 'failed', 'canceled'].includes(task.status)) throw new Error('Invalid scheduler task in store');
         integer(task.currentStep, 'currentStep', 0, task.status === 'done' ? task.steps.length : task.steps.length - 1);
         integer(task.attempts, 'attempts', 0, Number.MAX_SAFE_INTEGER);
@@ -145,12 +155,14 @@ export class Scheduler {
     if (!['pending', 'scheduled'].includes(old.status) || old.currentStep > 0 || old.attempts > 0 || old.condition === 'interrupted') throw new Error('Only tasks that have not started can be updated');
     const data = validate({ ...old, ...patch });
     this.validateDependencies(id, data.dependencyIds);
-    const targetCwd = await this.options.checkTarget(data.sessionId, data.workspaceId, { ...data, targetCwd: data.sessionId === old.sessionId ? old.targetCwd : undefined });
+    const sameTarget = (['sessionId', 'workspaceId', 'harness', 'model', 'profile', 'team'] as const).every(key => data[key] === old[key]);
+    const targetCwd = await this.options.checkTarget(data.sessionId, data.workspaceId, { ...data, targetCwd: sameTarget ? old.targetCwd : undefined });
     this.validateDependencies(id, data.dependencyIds);
     if (this.closed) throw new Error('Scheduler is closed');
     const task = this.change(id, t => {
       if (!['pending', 'scheduled'].includes(t.status) || t.currentStep > 0 || t.attempts > 0 || t.condition === 'interrupted' || JSON.stringify(t) !== JSON.stringify(old)) throw new Error('Task changed while updating');
       Object.assign(t, data, { targetCwd: targetCwd || undefined });
+      if (!sameTarget) delete t.executionSessionId;
       delete t.confirmedStep;
       if (patch?.schedule !== undefined) t.nextRunAt = due(data.schedule, Date.now());
       else if (t.condition === 'awaiting_confirmation') t.nextRunAt = Date.now();
@@ -223,15 +235,19 @@ export class Scheduler {
     if (this.closed) return;
     this.refreshDependencies();
     if (!this.started) return;
-    const runnable = this.tasks.filter(t => ['pending', 'scheduled'].includes(t.status) && !['manual_hold', 'awaiting_confirmation', 'interrupted'].includes(t.condition ?? '') && t.nextRunAt !== null && this.dependenciesReady(t) && !this.dependenciesFailed(t) && !this.active.has(t.id) && ![...this.active.values()].some(a => a.sessionId === t.sessionId));
+    const runnable = this.tasks.filter(t => ['pending', 'scheduled'].includes(t.status) && !['manual_hold', 'awaiting_confirmation', 'interrupted'].includes(t.condition ?? '') && t.nextRunAt !== null && this.dependenciesReady(t) && !this.dependenciesFailed(t) && !this.isActive(t));
     if (!runnable.length) return;
     const next = Math.min(...runnable.map(t => t.nextRunAt!));
     this.timer = setTimeout(() => this.pump(), Math.min(MAX_TIMER, Math.max(0, next - Date.now()))).unref();
   }
+  private isActive(task: SchedulerTask) {
+    const target = task.sessionId ?? task.executionSessionId;
+    return this.active.has(task.id) || (target !== undefined && [...this.active.values()].some(active => active.sessionId === target));
+  }
   private pump() {
     if (!this.started || this.closed) return;
     for (const task of this.tasks) {
-      if (!['pending', 'scheduled'].includes(task.status) || ['manual_hold', 'awaiting_confirmation', 'interrupted'].includes(task.condition ?? '') || !this.dependenciesReady(task) || task.nextRunAt === null || task.nextRunAt > Date.now() || this.active.has(task.id) || [...this.active.values()].some(a => a.sessionId === task.sessionId)) continue;
+      if (!['pending', 'scheduled'].includes(task.status) || ['manual_hold', 'awaiting_confirmation', 'interrupted'].includes(task.condition ?? '') || !this.dependenciesReady(task) || task.nextRunAt === null || task.nextRunAt > Date.now() || this.isActive(task)) continue;
       if (task.steps[task.currentStep].requiresConfirmation && task.confirmedStep !== task.currentStep) {
         const updated = this.change(task.id, t => { t.status = 'pending'; t.condition = 'awaiting_confirmation'; t.nextRunAt = null; this.log(t, 'awaiting_confirmation'); }); this.emit(updated, 'awaiting_confirmation'); continue;
       }
@@ -240,7 +256,7 @@ export class Scheduler {
         t.status = 'running'; t.condition = null; t.nextRunAt = null; t.attempts++;
         this.log(t, 'running', `Attempt ${t.attempts} of ${t.maxAttempts}`);
       });
-      this.active.set(task.id, { controller, sessionId: task.sessionId });
+      this.active.set(task.id, { controller, sessionId: task.sessionId ?? task.executionSessionId ?? null });
       this.emit(running, 'running'); void this.execute(running, controller);
     }
     this.arm();
@@ -252,11 +268,20 @@ export class Scheduler {
       if (cwd && !task.targetCwd) {
         task = this.change(task.id, t => { t.targetCwd = cwd; });
       }
-      await this.options.executor(copy(task), copy(task.steps[task.currentStep]), controller.signal, (event, message) => {
-        if (!this.closed && this.tasks.find(t => t.id === task.id)?.status === 'running') {
-          const updated = this.change(task.id, t => this.log(t, event, message));
-          this.emit(updated, event);
-        }
+      await this.options.executor(copy(task), copy(task.steps[task.currentStep]), controller.signal, {
+        log: (event, message) => {
+          if (!controller.signal.aborted) this.emit(this.change(task.id, t => this.log(t, event, message)), event);
+        },
+        bindSession: (sessionId) => {
+          controller.signal.throwIfAborted();
+          if (this.tasks.find(t => t.id === task.id)?.executionSessionId) throw new Error('Scheduled task already has an execution session');
+          const updated = this.change(task.id, t => {
+            t.executionSessionId = sessionId;
+            this.log(t, 'session_created', sessionId);
+          });
+          this.active.get(task.id)!.sessionId = sessionId;
+          this.emit(updated, 'session_created');
+        },
       });
       if (controller.signal.aborted || this.get(task.id).status !== 'running') return;
       const updated = this.change(task.id, t => {

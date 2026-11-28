@@ -326,7 +326,7 @@ export function createGatewayServer(input: Config) {
       type, title: `Scheduled task ${event.replaceAll('_', ' ')}`,
       body: safeMessage(detail ? `${task.title}\n${detail}` : task.title),
       safeBody: event === 'completed' ? 'A scheduled task finished.' : event === 'failed' ? 'A scheduled task failed.' : 'A scheduled task needs your attention.',
-      sessionId: task.sessionId,
+      sessionId: task.sessionId ?? task.executionSessionId ?? null,
       dedupKey: `scheduler:${task.id}:${event}:${task.currentStep}:${task.updatedAt}`,
     });
   }, { profiles, teams, orchestrator });

@@ -107,7 +107,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (m.method === 'session/set_config_option') { models[p.sessionId] = p.value; result({configOptions:options(p.sessionId)}); }
   if (m.method === 'session/prompt') {
     const text = p.prompt[0].text;
-    out({method:'session/update',params:{sessionId:p.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}});
+    const reply = text.endsWith('env') ? JSON.stringify({ probe: process.env.UNIHARN_SCHEDULER_ENV_PROBE ?? null }) : text;
+    out({method:'session/update',params:{sessionId:p.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:reply}}}});
     if (text.endsWith('hold')) held[p.sessionId] = m.id;
     else result({stopReason:text.endsWith('refuse') ? 'refusal' : 'end_turn'});
   }
@@ -121,10 +122,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   return bin;
 }
 
-function schedulerGateway(dir: string, bin: string, checkPath = (path: string) => path) {
+function schedulerGateway(dir: string, bin: string, checkPath = (path: string) => path, adapterOptions: { custom?: boolean; envAllowlist?: string[] } = {}) {
   const dataDir = join(dir, 'data');
   const registry = new HarnessRegistry(dataDir);
-  const adapter = new AcpHarnessAdapter({ id: 'fake', name: 'Fake', bin, acpArgs: [] });
+  const adapter = new AcpHarnessAdapter({ id: 'fake', name: 'Fake', bin, acpArgs: [], ...adapterOptions });
   registry.register(adapter);
   const workspaces = new WorkspaceStore(dataDir);
   const profiles = new ProfileStore(dataDir, checkPath);
@@ -253,6 +254,164 @@ test('confirmation and its retry survive restart without asking twice', async ()
   } finally { original.close(); restored?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a task without a session binds one scoped session across steps and restart', async () => {
+  const dir = fixture();
+  let creates = 0;
+  const calls: string[] = [];
+  const opts = {
+    checkTarget: (sessionId: string | null, workspaceId?: string, target?: any) => {
+      if (!sessionId && !target?.executionSessionId) {
+        assert.equal(workspaceId, 'ws_test');
+        assert.equal(target?.harness, 'fake');
+        assert.equal(target?.model, 'main');
+      }
+      return dir;
+    },
+    executor: async (task: any, step: any, _signal: AbortSignal, execution: any) => {
+      let sessionId = task.executionSessionId;
+      if (!sessionId) {
+        creates++;
+        sessionId = `fake:s${creates}`;
+        execution.bindSession(sessionId);
+      }
+      calls.push(`${sessionId}:${step.prompt}`);
+    },
+  };
+  let scheduler = new Scheduler(dir, opts);
+  let restored: Scheduler | undefined;
+  try {
+    await assert.rejects(
+      scheduler.create({ title: 'No model', sessionId: null, workspaceId: 'ws_test', harness: 'fake', steps: [{ prompt: 'one' }], schedule: { type: 'manual' } }),
+      /workspace with harness and model/,
+    );
+    const task = await scheduler.create({
+      title: 'Created', sessionId: null, workspaceId: 'ws_test', harness: 'fake', model: 'main',
+      steps: [{ prompt: 'one' }, { prompt: 'two', requiresConfirmation: true }], schedule: { type: 'immediate' },
+    });
+    scheduler.start();
+    await wait(() => scheduler.get(task.id).condition === 'awaiting_confirmation');
+    assert.equal(creates, 1);
+    assert.equal(scheduler.get(task.id).executionSessionId, 'fake:s1');
+    scheduler.close();
+
+    restored = new Scheduler(dir, opts);
+    restored.start();
+    restored.confirm(task.id);
+    await wait(() => restored!.get(task.id).status === 'done');
+    assert.equal(creates, 1);
+    assert.deepEqual(calls, ['fake:s1:one', 'fake:s1:two']);
+  } finally { scheduler.close(); restored?.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a task without a session creates one profile-scoped session and reuses it for later steps', async () => {
+  const dir = fixture();
+  const gateway = schedulerGateway(dir, mockAgent(dir));
+  try {
+    const { adapter, profiles, scheduler, events, workspaces } = gateway;
+    const profile = profiles.create({ name: 'Profile', cwd: dir, harnessId: 'fake', model: 'main', prelude: 'project rules' });
+    scheduler.start();
+    const task = await scheduler.create(input({
+      sessionId: null, profile: profile.id, steps: [{ prompt: 'first' }, { prompt: 'second' }], schedule: { type: 'immediate' },
+    }));
+    await wait(() => scheduler.get(task.id).status === 'done');
+
+    const current = scheduler.get(task.id);
+    assert.equal(current.sessionId, null);
+    assert.equal(current.targetCwd, dir);
+    assert.match(current.executionSessionId ?? '', /^fake:/);
+    assert.equal(current.logs.filter(log => log.event === 'session_created').length, 1);
+    const session = adapter.manager.sessions.get(current.executionSessionId!.slice('fake:'.length))!;
+    assert.equal(session.configOptions.find(option => option.id === 'model')?.currentValue, 'main');
+    assert.equal(session.options.prelude, 'project rules');
+    assert.equal(session.preludePending, false);
+    const prompts = session.events
+      .filter(event => event.update.sessionUpdate === 'user_message_chunk')
+      .map(event => event.update.content.text);
+    assert.deepEqual(prompts, ['project rules\n\nfirst', 'second']);
+    assert.ok(workspaces.list().some(workspace => workspace.sessions.some(row => row.sessionId === current.executionSessionId)));
+    assert.equal(events.at(-1)?.event, 'completed');
+  } finally { gateway.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a profile environment allowlist applies to a task-created session', async () => {
+  const dir = fixture();
+  const previous = process.env.UNIHARN_SCHEDULER_ENV_PROBE;
+  process.env.UNIHARN_SCHEDULER_ENV_PROBE = 'profile-env';
+  const gateway = schedulerGateway(dir, mockAgent(dir), path => path, { custom: true, envAllowlist: ['UNIHARN_SCHEDULER_ENV_PROBE'] });
+  try {
+    const { adapter, profiles, scheduler } = gateway;
+    const profile = profiles.create({
+      name: 'Environment', cwd: dir, harnessId: 'fake', envAllowlist: ['UNIHARN_SCHEDULER_ENV_PROBE'],
+    });
+    scheduler.start();
+    const task = await scheduler.create(input({ sessionId: null, profile: profile.id, steps: [{ prompt: 'show env' }], schedule: { type: 'immediate' } }));
+    await wait(() => scheduler.get(task.id).status === 'done');
+    const session = adapter.manager.sessions.get(scheduler.get(task.id).executionSessionId!.slice('fake:'.length))!;
+    assert.deepEqual(session.options.envAllowlist, ['UNIHARN_SCHEDULER_ENV_PROBE']);
+    const reply = session.events.find(event => event.update.sessionUpdate === 'agent_message_chunk')?.update.content.text;
+    assert.deepEqual(JSON.parse(reply), { probe: 'profile-env' });
+  } finally {
+    gateway.close();
+    if (previous === undefined) delete process.env.UNIHARN_SCHEDULER_ENV_PROBE;
+    else process.env.UNIHARN_SCHEDULER_ENV_PROBE = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a task without a session binds a team parent and runs roles with the team profile', async () => {
+  const dir = fixture();
+  const gateway = schedulerGateway(dir, mockAgent(dir));
+  try {
+    const { profiles, teams, orchestrator, scheduler } = gateway;
+    const profile = profiles.create({ name: 'Team profile', cwd: dir, harnessId: 'fake', prelude: 'team rules' });
+    const team = teams.create({ name: 'Team', cwd: dir, profileId: profile.id, roles: [{ name: 'Reviewer', harnessId: 'fake' }] });
+    scheduler.start();
+    const task = await scheduler.create(input({ sessionId: null, team: team.id, steps: [{ prompt: 'review' }], schedule: { type: 'immediate' } }));
+    await wait(() => scheduler.get(task.id).status === 'done');
+
+    const current = scheduler.get(task.id);
+    assert.equal(current.sessionId, null);
+    assert.match(current.executionSessionId ?? '', /^fake:/);
+    assert.equal(current.logs.filter(log => log.event === 'session_created').length, 1);
+    const [link] = orchestrator.list();
+    assert.equal(link.parentSessionId, current.executionSessionId);
+    assert.match(link.output ?? '', /team rules[\s\S]*review/);
+    assert.ok(current.logs.some(log => log.event === 'role_completed' && log.message?.startsWith('Reviewer:')));
+  } finally { gateway.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a task-created session is root-checked before launch and again before replay', async () => {
+  const dir = fixture();
+  const bin = mockAgent(dir);
+  const allowed = schedulerGateway(dir, bin);
+  let denied: ReturnType<typeof schedulerGateway> | undefined;
+  try {
+    const profile = allowed.profiles.create({ name: 'Profile', cwd: dir, harnessId: 'fake' });
+    const pending = await allowed.scheduler.create(input({ title: 'Pending', sessionId: null, profile: profile.id }));
+    const held = await allowed.scheduler.create(input({
+      title: 'Held', sessionId: null, profile: profile.id, steps: [{ prompt: 'hold' }], schedule: { type: 'immediate' },
+    }));
+    assert.equal(pending.targetCwd, dir);
+    allowed.scheduler.start();
+    await wait(() => !!allowed.scheduler.get(held.id).executionSessionId && allowed.scheduler.get(held.id).logs.some(log => log.event === 'running'));
+    const executionSessionId = allowed.scheduler.get(held.id).executionSessionId;
+    allowed.close();
+
+    denied = schedulerGateway(dir, bin, () => { throw new Error('Outside current roots'); });
+    denied.scheduler.start();
+    denied.scheduler.release(pending.id);
+    denied.scheduler.release(held.id);
+    await wait(() => denied!.scheduler.get(pending.id).status === 'failed' && denied!.scheduler.get(held.id).status === 'failed');
+    assert.match(denied.scheduler.get(pending.id).logs.at(-1)?.message ?? '', /Outside current roots/);
+    assert.match(denied.scheduler.get(held.id).logs.at(-1)?.message ?? '', /Outside current roots/);
+    assert.equal(denied.scheduler.get(held.id).executionSessionId, executionSessionId);
+    assert.equal(denied.adapter.manager.sessions.size, 0);
+  } finally {
+    allowed.close(); denied?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a restored unscoped task reloads its checked folder and revalidates current roots before submitting', async () => {
   const dir = fixture();
   const bin = mockAgent(dir);
@@ -335,6 +494,99 @@ test('authenticated scheduler RPCs enforce roots and report one terminal queue n
     assert.equal(terminal.length, 2);
     assert.ok(terminal.some((row: any) => row.dedupKey.startsWith(`scheduler:${scheduled[0]}:completed:`) && row.safeBody === 'A scheduled task finished.'));
     assert.ok(terminal.some((row: any) => row.dedupKey.startsWith(`scheduler:${scheduled[1]}:failed:`) && row.body.includes('refusal')));
+  } finally { ws?.terminate(); await server.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('authenticated scheduler RPCs create sessions for profile, workspace and team targets', { timeout: 15000 }, async () => {
+  const dir = fixture();
+  const bin = mockAgent(dir);
+  const root = join(dir, 'allowed');
+  mkdirSync(root);
+  const dataDir = join(dir, 'data');
+  const config = loadConfig({ argv: ['node', 'uniharn', 'gateway', '--data-dir', dataDir, '--host', '127.0.0.1', '--devin', bin, '--port', '0', '--roots', root, '--strict-roots'], env: { ...process.env, UNIHARN_TOKEN: 'test-token' }, detectTailscale: () => null, detectMagicDns: () => null });
+  const server = createGatewayServer(config);
+  let ws: WebSocket | undefined;
+  try {
+    const [{ port }] = await server.start();
+    ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await once(ws, 'open');
+    let next = 0;
+    const request = (type: string, params: any = {}) => new Promise<any>((resolve, reject) => {
+      const id = ++next;
+      const timer = setTimeout(() => reject(Error(`RPC timeout: ${type}`)), 3000);
+      const listener = (raw: any) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === 'response' && msg.id === id) {
+          clearTimeout(timer);
+          ws!.off('message', listener);
+          resolve(msg);
+        }
+      };
+      ws!.on('message', listener);
+      ws!.send(JSON.stringify({ id, type, ...params }));
+    });
+    const waitForTask = async (id: string) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const tasks = (await request('scheduler.list')).result.tasks;
+        const task = tasks.find((row: any) => row.id === id);
+        if (task && ['done', 'failed', 'canceled'].includes(task.status)) return task;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw new Error(`Task did not finish: ${id}`);
+    };
+
+    assert.equal((await request('hello', { token: 'test-token' })).ok, true);
+    const profile = (await request('profiles.create', {
+      profile: { name: 'Automation', cwd: root, harnessId: 'devin', model: 'main', prelude: 'profile rules' },
+    })).result.profile;
+    const team = (await request('teams.create', {
+      team: { name: 'Automation team', cwd: root, roles: [{ name: 'Reviewer', harnessId: 'devin' }] },
+    })).result.team;
+
+    const profileId = (await request('scheduler.create', {
+      task: { title: 'Profile task', sessionId: null, profile: profile.id, steps: [{ prompt: 'profile work' }], schedule: { type: 'immediate' } },
+    })).result.task.id;
+    const profileTask = await waitForTask(profileId);
+    assert.equal(profileTask.status, 'done');
+    assert.equal(profileTask.sessionId, null);
+    assert.equal(profileTask.targetCwd, root);
+    assert.ok(profileTask.executionSessionId);
+    assert.equal(profileTask.logs.filter((log: any) => log.event === 'session_created').length, 1);
+    const bySession = (await request('scheduler.list', { sessionId: profileTask.executionSessionId })).result.tasks;
+    assert.deepEqual(bySession.map((task: any) => task.id), [profileId]);
+
+    const workspace = (await request('workspaces.create', { cwd: root, harnessId: 'devin' })).result.workspace;
+    const workspaceId = (await request('scheduler.create', {
+      task: {
+        title: 'Workspace task', sessionId: null, workspaceId: workspace.workspaceId, harness: 'devin', model: 'main',
+        steps: [{ prompt: 'workspace work' }], schedule: { type: 'immediate' },
+      },
+    })).result.task.id;
+    const workspaceTask = await waitForTask(workspaceId);
+    assert.equal(workspaceTask.status, 'done');
+    assert.equal(workspaceTask.workspaceId, workspace.workspaceId);
+    assert.ok(workspaceTask.executionSessionId);
+    assert.notEqual(workspaceTask.executionSessionId, profileTask.executionSessionId);
+
+    const teamId = (await request('scheduler.create', {
+      task: { title: 'Team task', sessionId: null, team: team.id, steps: [{ prompt: 'team work' }], schedule: { type: 'immediate' } },
+    })).result.task.id;
+    const teamTask = await waitForTask(teamId);
+    assert.equal(teamTask.status, 'done');
+    assert.ok(teamTask.executionSessionId);
+    assert.ok(teamTask.logs.some((log: any) => log.event === 'role_completed' && log.message?.startsWith('Reviewer:')));
+
+    const workspaces = (await request('workspaces.list')).result.workspaces;
+    const attached = workspaces.flatMap((workspace: any) => workspace.sessions);
+    assert.ok(attached.some((row: any) => row.sessionId === profileTask.executionSessionId));
+    assert.ok(attached.some((row: any) => row.sessionId === workspaceTask.executionSessionId));
+    assert.ok(attached.some((row: any) => row.sessionId === teamTask.executionSessionId));
+    const notifications = (await request('notifications.list')).result.notifications;
+    const terminal = notifications.filter((row: any) => ['task_completed', 'execution_failed'].includes(row.type));
+    assert.equal(terminal.length, 3);
+    assert.ok(terminal.some((row: any) => row.dedupKey.startsWith(`scheduler:${profileId}:completed:`)
+      && row.sessionId === profileTask.executionSessionId));
   } finally { ws?.terminate(); await server.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
