@@ -16,7 +16,7 @@
     emptyDraft,
     lastResult,
     logLabel,
-    newSessionFolder,
+    newSessionTarget,
     normalizeTask,
     progressText,
     scheduleText,
@@ -151,10 +151,9 @@
   let session = $derived(newSession ? null : (app.sessions.find((s) => s.id === draft.sessionId) ?? null));
   let sessionHarness = $derived(session?.harnessId ?? (draft.sessionId.includes(':') ? draft.sessionId.slice(0, draft.sessionId.indexOf(':')) : 'devin'));
   let draftProfile = $derived(ops.profiles.find((p) => p.id === draft.profile) ?? null);
-  // A new session runs on the picked harness, or the profile's.
-  let newHarness = $derived(draft.harness || draftProfile?.harnessId || '');
   let workspace = $derived(app.workspaces.find((w) => w.workspaceId === draft.workspaceId) ?? null);
-  let folder = $derived(newSession ? newSessionFolder(draft, app.workspaces, ops.profiles, ops.teams) : '');
+  let newTarget = $derived(newSessionTarget(draft, app.workspaces, ops.profiles, ops.teams));
+  let folder = $derived(newSession ? newTarget.folder : '');
   // The gateway refuses a profile or team whose folder or harness differs from the session's, and a profile
   // tied to another workspace than the task's.
   let profileChoices = $derived(
@@ -163,10 +162,10 @@
     )
   );
   let teamChoices = $derived(ops.teams.filter((t) => !session?.cwd || !t.cwd || t.cwd === session.cwd));
-  let models = $derived(app.harnesses.find((h) => h.id === (newSession ? newHarness : sessionHarness))?.models ?? []);
+  let models = $derived(app.harnesses.find((h) => h.id === (newSession ? newTarget.harness : sessionHarness))?.models ?? []);
   let blocked = $derived(cyclicChoices(all, editingId));
   let dependencyChoices = $derived(all.filter((t) => !blocked.has(t.id) && t.id !== editingId));
-  let problem = $derived(draftProblem(draft, now, folder));
+  let problem = $derived(draftProblem(draft, now, newTarget.problem));
 
   function pickSession(id: string) {
     draft.sessionId = id;
@@ -252,7 +251,7 @@
             <p>No {FILTERS.find((f) => f.id === filter)?.label.toLowerCase()} tasks.</p>
           {:else}
             <h2>No tasks yet</h2>
-            <p>A task sends one or more prompts to a session, or to a new session started from a profile or team, now, later or after other tasks finish. Steps that need your confirmation stop and wait.</p>
+            <p>A task sends one or more prompts to a session, or to a new session started in a workspace or from a profile or team, now, later or after other tasks finish. Steps that need your confirmation stop and wait.</p>
             <button class="btn primary" onclick={openNew} disabled={!online}><Icon name="plus" size={18} /> New task</button>
           {/if}
         </div>

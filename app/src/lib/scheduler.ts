@@ -1,7 +1,7 @@
 // Scheduled tasks as the Tasks screen reads and edits them. The gateway (gateway/src/scheduler.ts) owns the
 // state machine; these helpers normalize its rows, describe them and turn the editor form into create/update input.
 import type { Json } from './types.ts';
-import { teamFolder, type Profile, type Team } from './operations.ts';
+import type { Profile, Team } from './operations.ts';
 
 export const TASK_STATUSES = ['pending', 'scheduled', 'running', 'done', 'failed', 'canceled'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
@@ -260,7 +260,7 @@ export function taskSessionId(task: Pick<Task, 'sessionId' | 'executionSessionId
 
 export type When = Schedule['type'];
 
-/** Run the steps in a session that exists, or let the gateway start a new one from a profile or team. */
+/** Run the steps in a session that exists, or let the gateway start a new one from a workspace, profile or team. */
 export type TaskTarget = 'session' | 'new';
 
 /** The editor form. Text fields stay strings; empty means "not set". */
@@ -270,7 +270,7 @@ export interface TaskDraft {
   sessionId: string;
   /** A workspace whose folder the new session starts in. Kept, but not editable, for an existing session. */
   workspaceId: string;
-  /** The new session's harness; empty means the profile's. */
+  /** The new session's harness; empty means the profile's, the team's first role's or the workspace's. */
   harness: string;
   model: string;
   profile: string;
@@ -335,27 +335,40 @@ export function draftFromTask(task: Task, now = Date.now()): TaskDraft {
 }
 
 /**
- * The folder a new session starts in: the workspace's, then the profile's, then the team's (its own folder or
- * its profile's). Empty when none of them has one.
+ * Where and on which harness the gateway starts a new session for the draft, following its scheduler target
+ * rules: the folder is the profile's (the team's profile when only a team is picked), then the team's, then the
+ * workspace's, and a picked workspace must have that folder. The harness is the profile's, then the picked one,
+ * then the team's first role's, then the workspace's active harness. A workspace without a profile or team needs
+ * a picked harness and model. `problem` says why the gateway would refuse.
  */
-export function newSessionFolder(
-  draft: Pick<TaskDraft, 'workspaceId' | 'profile' | 'team'>,
-  workspaces: { workspaceId: string; cwd: string }[],
+export function newSessionTarget(
+  draft: Pick<TaskDraft, 'workspaceId' | 'profile' | 'team' | 'harness' | 'model'>,
+  workspaces: { workspaceId: string; cwd: string; activeHarnessId?: string | null }[],
   profiles: Profile[],
   teams: Team[]
 ) {
-  const workspace = workspaces.find((w) => w.workspaceId === draft.workspaceId);
-  const profile = profiles.find((p) => p.id === draft.profile);
   const team = teams.find((t) => t.id === draft.team);
-  return workspace?.cwd || profile?.cwd || (team ? teamFolder(team, profiles) : '');
+  const profile = profiles.find((p) => p.id === (draft.profile || team?.profileId));
+  const workspaceId = draft.workspaceId || profile?.workspaceId;
+  const workspace = workspaces.find((w) => w.workspaceId === workspaceId);
+  const folder = profile?.cwd || team?.cwd || workspace?.cwd || '';
+  const harness = profile?.harnessId || draft.harness || team?.roles[0]?.harnessId || workspace?.activeHarnessId || '';
+
+  let problem: string | null = null;
+  if (!draft.workspaceId && !draft.profile && !draft.team) problem = 'Pick the workspace, profile or team the new session starts from.';
+  else if (!draft.profile && !draft.team && (!draft.harness || !draft.model)) problem = 'Pick the harness and model for a new session in a workspace without a profile or team.';
+  else if (!folder) problem = 'Pick a workspace, or a profile or team with a folder.';
+  else if (workspace && workspace.cwd !== folder) problem = "The workspace's folder differs from the profile's or team's folder.";
+  else if (profile && draft.harness && draft.harness !== profile.harnessId) problem = "A new session from a profile runs on the profile's harness.";
+  else if (!harness) problem = 'Pick the harness the new session runs on.';
+  return { folder, harness, problem };
 }
 
-/** Why the form cannot be saved yet, or null. `folder` is where a new session would start (see newSessionFolder). */
-export function draftProblem(draft: TaskDraft, now = Date.now(), folder = ''): string | null {
+/** Why the form cannot be saved yet, or null. `newSessionProblem` comes from newSessionTarget for the New session target. */
+export function draftProblem(draft: TaskDraft, now = Date.now(), newSessionProblem: string | null = null): string | null {
   if (!draft.title.trim()) return 'Give the task a title.';
   if (draft.target === 'session' && !draft.sessionId) return 'Pick the session the task runs in.';
-  if (draft.target === 'new' && !draft.profile && !draft.team) return 'Pick the profile or team the new session starts from.';
-  if (draft.target === 'new' && !folder) return 'Pick a workspace, or a profile or team with a folder.';
+  if (draft.target === 'new' && newSessionProblem) return newSessionProblem;
   if (!draft.steps.length || draft.steps.some((s) => !s.prompt.trim())) return 'Every step needs a prompt.';
   if (draft.when === 'delay' && !(draft.delayMinutes >= 1)) return 'The delay must be at least one minute.';
   if (draft.when === 'at') {
@@ -369,7 +382,7 @@ export function draftProblem(draft: TaskDraft, now = Date.now(), folder = ''): s
 /**
  * scheduler.create / scheduler.update input. Cleared choices are sent as null so an update removes them
  * (the gateway merges the patch over the stored task). For an existing session the harness is the session's;
- * for a new session it is the one picked, or null for the profile's, and the session id is null.
+ * for a new session it is the one picked, or null for the gateway's choice, and the session id is null.
  */
 export function taskInput(draft: TaskDraft, sessionHarness: string | null) {
   let schedule: Schedule = { type: draft.when } as Schedule;

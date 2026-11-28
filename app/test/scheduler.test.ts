@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { draftFromTask, draftProblem, emptyDraft, logLabel, newSessionFolder, normalizeTask, taskInput, taskSessionId } from '../src/lib/scheduler.ts';
+import { draftFromTask, draftProblem, emptyDraft, logLabel, newSessionTarget, normalizeTask, taskInput, taskSessionId } from '../src/lib/scheduler.ts';
 import type { Profile, Team } from '../src/lib/operations.ts';
 
 const NOW = Date.UTC(2026, 10, 28, 12);
@@ -10,7 +10,11 @@ const teams: Team[] = [
   { id: 't2', name: 'Pair', roles: [{ name: 'Builder', harnessId: 'codex' }], profileId: 'p1' },
   { id: 't3', name: 'Loose', roles: [{ name: 'Builder', harnessId: 'codex' }] }
 ];
-const workspaces = [{ workspaceId: 'w1', cwd: '/repo/workspace' }];
+const workspaces = [
+  { workspaceId: 'w1', cwd: '/repo/workspace', activeHarnessId: 'claude' },
+  { workspaceId: 'w2', cwd: '/repo/app', activeHarnessId: 'devin' },
+  { workspaceId: 'w3', cwd: '/repo/bare', activeHarnessId: null }
+];
 
 const raw = (over: Record<string, unknown> = {}) => ({
   id: 'task1',
@@ -50,24 +54,48 @@ test('editing a new-session task opens the New session target with its choices',
   assert.equal(existing.harness, '');
 });
 
-test('a new session starts in the workspace folder, then the profile, then the team', () => {
-  const folder = (over: { workspaceId?: string; profile?: string; team?: string }) =>
-    newSessionFolder({ workspaceId: '', profile: '', team: '', ...over }, workspaces, profiles, teams);
-  assert.equal(folder({ workspaceId: 'w1', profile: 'p1' }), '/repo/workspace');
-  assert.equal(folder({ profile: 'p1', team: 't1' }), '/repo/app');
-  assert.equal(folder({ team: 't1' }), '/repo/team');
-  assert.equal(folder({ team: 't2' }), '/repo/app');
-  assert.equal(folder({ team: 't3' }), '');
+const target = (over: { workspaceId?: string; profile?: string; team?: string; harness?: string; model?: string }) =>
+  newSessionTarget({ workspaceId: '', profile: '', team: '', harness: '', model: '', ...over }, workspaces, profiles, teams);
+
+test('a workspace alone starts the new session in its folder with a picked harness and model', () => {
+  const needs = 'Pick the harness and model for a new session in a workspace without a profile or team.';
+  assert.equal(target({ workspaceId: 'w1' }).problem, needs);
+  assert.equal(target({ workspaceId: 'w1', harness: 'codex' }).problem, needs);
+  assert.equal(target({ workspaceId: 'w1', model: 'opus' }).problem, needs);
+  assert.deepEqual(target({ workspaceId: 'w1', harness: 'codex', model: 'gpt-5' }), { folder: '/repo/workspace', harness: 'codex', problem: null });
+  assert.deepEqual(target({ workspaceId: 'w3', harness: 'devin', model: 'swe-1' }), { folder: '/repo/bare', harness: 'devin', problem: null });
+
+  const draft = { ...emptyDraft('', NOW, 'new'), title: 'Nightly', workspaceId: 'w1', harness: 'claude', model: 'opus', steps: [{ prompt: 'Go', requiresConfirmation: false }] };
+  assert.equal(draftProblem(draft, NOW, target(draft).problem), null);
+  assert.equal(draftProblem({ ...draft, model: '' }, NOW, target({ ...draft, model: '' }).problem), needs);
+  const input = taskInput(draft, 'devin');
+  assert.equal(input.sessionId, null);
+  assert.equal(input.workspaceId, 'w1');
+  assert.equal(input.profile, null);
+  assert.equal(input.team, null);
+  assert.equal(input.harness, 'claude');
+  assert.equal(input.model, 'opus');
 });
 
-test('the New session target needs a profile or team and a folder', () => {
+test('a new session follows the gateway: profile folder and harness first, then the team, then the workspace', () => {
+  assert.deepEqual(target({ profile: 'p1' }), { folder: '/repo/app', harness: 'codex', problem: null });
+  assert.deepEqual(target({ profile: 'p1', workspaceId: 'w2' }), { folder: '/repo/app', harness: 'codex', problem: null });
+  assert.deepEqual(target({ team: 't1' }), { folder: '/repo/team', harness: 'claude', problem: null });
+  assert.deepEqual(target({ team: 't2' }), { folder: '/repo/app', harness: 'codex', problem: null });
+  assert.equal(target({ team: 't3' }).problem, 'Pick a workspace, or a profile or team with a folder.');
+  assert.deepEqual(target({ team: 't3', workspaceId: 'w1' }), { folder: '/repo/workspace', harness: 'codex', problem: null });
+  assert.equal(target({ profile: 'p1', workspaceId: 'w1' }).problem, "The workspace's folder differs from the profile's or team's folder.");
+  assert.equal(target({ profile: 'p1', harness: 'claude' }).problem, "A new session from a profile runs on the profile's harness.");
+  assert.equal(target({ team: 't1', harness: 'codex' }).harness, 'codex');
+});
+
+test('the New session target needs a workspace, profile or team', () => {
   const draft = { ...emptyDraft('', NOW, 'new'), title: 'Nightly', steps: [{ prompt: 'Go', requiresConfirmation: false }] };
-  assert.equal(draftProblem(draft, NOW, ''), 'Pick the profile or team the new session starts from.');
-  assert.equal(draftProblem({ ...draft, team: 't3' }, NOW, ''), 'Pick a workspace, or a profile or team with a folder.');
-  assert.equal(draftProblem({ ...draft, profile: 'p1' }, NOW, '/repo/app'), null);
+  assert.equal(draftProblem(draft, NOW, target(draft).problem), 'Pick the workspace, profile or team the new session starts from.');
+  assert.equal(draftProblem({ ...draft, profile: 'p1' }, NOW, target({ profile: 'p1' }).problem), null);
   // The existing-session target still needs a session and nothing else.
-  assert.equal(draftProblem({ ...draft, target: 'session' }, NOW), 'Pick the session the task runs in.');
-  assert.equal(draftProblem({ ...draft, target: 'session', sessionId: 'devin:s1' }, NOW), null);
+  assert.equal(draftProblem({ ...draft, target: 'session' }, NOW, target(draft).problem), 'Pick the session the task runs in.');
+  assert.equal(draftProblem({ ...draft, target: 'session', sessionId: 'devin:s1' }, NOW, target(draft).problem), null);
 });
 
 test('a New session task is sent with a null session id and its picked harness', () => {

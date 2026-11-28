@@ -67,6 +67,7 @@ The repository has two packages.
 - A profile saves a project folder with its harness, model, subagent model, standing instructions, default branch, Git workflow notes, common commands and an environment variable allowlist. It can also be bound to a workspace.
 - Pick a profile next to **New session** to start sessions in its folder with those settings, or start one directly from the Profiles screen.
 - The instructions, Git notes, default branch and common commands are sent ahead of the first prompt.
+- A profile's environment allowlist only works with a custom ACP agent whose own environment allowlist matches it. The harness then receives the listed variables plus `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. The gateway refuses a session or scheduled task that pairs it with any other harness.
 
 ### Teams
 
@@ -76,7 +77,7 @@ The repository has two packages.
 ### Scheduled tasks
 
 - A task sends one or more prompts to a session right away, after a delay, at a set time, or when you release it from hold.
-- A task runs in an existing session, or in a new session the gateway starts when the task first runs. A new session starts from a profile or team, in a workspace's folder or else the profile's or team's folder, with an optional harness and model.
+- A task runs in an existing session, or in a new session the gateway starts when the task first runs. A new session starts from a profile or team with an optional harness and model, or from a workspace alone with a harness and model you pick. It runs in the profile's folder, else the team's, else the workspace's, and a picked workspace must use that folder. It runs on the profile's harness, else the picked one, else the team's first role's.
 - Tasks can wait for other tasks to finish, and fail if one of those fails or is canceled. The editor only offers dependencies that cannot form a loop.
 - A step marked **Confirm first** pauses the task until you confirm it, which suits destructive or expensive steps.
 - Steps can retry with a delay, run under a profile, or be delegated to every role of a team.
