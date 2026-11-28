@@ -172,6 +172,28 @@ test('an existing busy target defers without burning retries and its scheduled t
   } finally { gateway.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('scheduled parent model does not override models on different role harnesses', async () => {
+  const dir = fixture();
+  const bin = mockAgent(dir);
+  const otherBin = join(dir, 'other.cjs');
+  writeFileSync(otherBin, readFileSync(bin, 'utf8').replace("{value:'main'},{value:'child'}", "{value:'other'}"), { mode: 0o755 });
+  const gateway = schedulerGateway(dir, bin);
+  const other = new AcpHarnessAdapter({ id: 'other', name: 'Other', bin: otherBin, acpArgs: [] });
+  gateway.registry.register(other);
+  try {
+    const parent = await gateway.registry.createSession('fake', dir);
+    const team = gateway.teams.create({ name: 'Mixed', cwd: dir, roles: [
+      { name: 'First', harnessId: 'fake', model: 'child' },
+      { name: 'Second', harnessId: 'other', model: 'other' },
+    ] });
+    const task = await gateway.scheduler.create(input({ sessionId: `fake:${parent.sessionId}`, model: 'main', team: team.id, schedule: { type: 'immediate' } }));
+    gateway.scheduler.start();
+    await wait(() => ['done', 'failed'].includes(gateway.scheduler.get(task.id).status));
+    assert.equal(gateway.scheduler.get(task.id).status, 'done');
+    assert.deepEqual(Object.fromEntries(gateway.orchestrator.list().map(link => [link.harnessId, link.model])), { other: 'other', fake: 'child' });
+  } finally { other.stop(); gateway.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('a partial team launch cancels the started role, records the failed role and skips the configured retry', async () => {
   const dir = fixture();
   const gateway = schedulerGateway(dir, mockAgent(dir));

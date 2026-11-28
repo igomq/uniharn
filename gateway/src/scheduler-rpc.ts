@@ -189,7 +189,6 @@ export function gatewaySchedulerOptions(registry: HarnessRegistry, workspaces: W
         try {
           await launchTeam(presets.orchestrator, target.team, step.prompt, target.cwd, checkPath, target.scopedId, target.profile, {
             group,
-            model: task.model,
             onLaunch(role, { link }) {
               roles.push({ role, link });
               execution.log('role_started', `${role.name} (${role.harnessId}): ${link.id}`);

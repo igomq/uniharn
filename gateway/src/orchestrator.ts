@@ -37,6 +37,8 @@ export interface SessionLink {
   branch: string | null;
   /** Model the subagent was started with; null means the harness default. */
   model?: string | null;
+  /** Original resolved launch settings, retained for retries across gateway restarts. */
+  launchContext?: LaunchContext;
   /** Git HEAD the session (or its worktree) started from; null outside a git repo. */
   baseSha?: string | null;
   /** Settings actually in effect on the child before its first prompt. */
@@ -74,6 +76,12 @@ export interface DelegationGroup {
   signal: AbortSignal;
   pending: Set<Promise<void>>;
   children: Set<string>;
+}
+
+interface LaunchContext {
+  cwd: string; worktree: boolean; prompt: string; model: string | null;
+  mode?: string | null; effort?: string | null; prelude?: string;
+  subagentModel?: string | null; envAllowlist?: string[];
 }
 
 interface DelegationOptions {
@@ -484,6 +492,7 @@ export class Orchestrator extends EventEmitter {
     envAllowlist?: string[],
     subagentModel?: string | null,
     group?: DelegationGroup,
+    launchContext?: LaunchContext,
   ) {
     group?.signal.throwIfAborted();
     const adapter = this.registry.require(harnessId);
@@ -535,6 +544,7 @@ export class Orchestrator extends EventEmitter {
       model,
       baseSha,
       applied,
+      ...(launchContext ? { launchContext } : {}),
       status: 'running',
       output: null,
       stopReason: null,
@@ -632,6 +642,29 @@ export class Orchestrator extends EventEmitter {
     return launch;
   }
 
+  /** Retry from the persisted launch snapshot. Older links retain the available settings. */
+  async retry(id: string) {
+    const link = this.links.get(id);
+    if (!link) throw new Error('Delegation not found');
+    if (link.kind !== 'delegate') throw new Error('Only delegations can be retried');
+    if (link.status === 'running') throw new Error('Cannot retry a running delegation');
+    const context = link.launchContext;
+    if (!context) return this.delegate(link.parentSessionId || null, link.harnessId, link.task, {
+      cwd: link.cwd, model: link.model, mode: link.applied?.mode,
+    });
+    if (this.settings && !this.settings.policy(link.harnessId).enabled) throw new Error(`Delegation to ${link.harnessId} is disabled in Settings > Subagents`);
+    if (link.parentSessionId) await this.source(link.parentSessionId);
+    const cwd = this.paths?.check(context.cwd) ?? context.cwd;
+    const wt = context.worktree ? await createWorktree(cwd, randomUUID().slice(0, 8), this.paths?.check) : null;
+    try {
+      return await this.start('delegate', link.parentSessionId, link.harnessId, cwd, link.task, context.prompt, wt,
+        context.model, context.effort, context.mode, context.prelude, context.envAllowlist, context.subagentModel, undefined, context);
+    } catch (error) {
+      if (wt) await removeWorktree(cwd, wt);
+      throw error;
+    }
+  }
+
   async drainDelegations(group: DelegationGroup) {
     while (group.pending.size) await Promise.all(group.pending);
     for (const child of group.children) this.delegationGroups.delete(child);
@@ -655,7 +688,8 @@ export class Orchestrator extends EventEmitter {
       const model = opts.model === undefined ? (inheritedModel ?? this.settings?.defaultModel(harnessId) ?? null) : opts.model || null;
       const prelude = opts.prelude ?? parent?.session.options?.prelude;
       const envAllowlist = opts.envAllowlist ?? parent?.session.options?.envAllowlist;
-      return await this.start('delegate', parentSessionId ?? '', harnessId, cwd, task, prompt, wt, model, opts.effort || null, opts.mode, prelude, envAllowlist, inheritedModel, group);
+      const context: LaunchContext = { cwd, worktree: !!opts.worktree, prompt, model, effort: opts.effort || null, mode: opts.mode, prelude, envAllowlist, subagentModel: inheritedModel };
+      return await this.start('delegate', parentSessionId ?? '', harnessId, cwd, task, prompt, wt, model, opts.effort || null, opts.mode, prelude, envAllowlist, inheritedModel, group, context);
     } catch (e) {
       if (wt) await removeWorktree(cwd, wt);
       throw e;

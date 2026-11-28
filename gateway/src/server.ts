@@ -598,7 +598,7 @@ export function createGatewayServer(input: Config) {
       case 'teams.start': {
         const team = teams.get(requireString(p.teamId, 'teamId'));
         if (!team) throw new Error('Team not found');
-        const profileId = p.profileId ?? team.profileId;
+        const profileId = p.profileId === undefined ? team.profileId : p.profileId;
         const profile = profileId ? profiles.get(requireString(profileId, 'profileId')) : undefined;
         if (profileId && !profile) throw new Error('Profile not found');
         if (team.cwd) absCwd(team.cwd);
@@ -613,6 +613,11 @@ export function createGatewayServer(input: Config) {
         const id = requireString(p.sessionId, 'sessionId');
         const target = requireString(p.harnessId, 'harnessId');
         const { link } = await orchestrator.handoff(id, target, typeof p.instruction === 'string' ? p.instruction : undefined);
+        c.subs.add(link.childSessionId);
+        return { link };
+      }
+      case 'orchestration.retry': {
+        const { link } = await orchestrator.retry(requireString(p.linkId, 'linkId'));
         c.subs.add(link.childSessionId);
         return { link };
       }

@@ -70,7 +70,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     assert.equal(loaded.options.prelude, 'Project rules');
     assert.equal(loaded.preludePending, false);
     const orch = new Orchestrator(second.registry, join(dir, 'data'));
-    const team = { id:'t', name:'T', roles:[{name:'reviewer', harnessId:'fake', mode:'code', effort:'high', instruction:'Review only'}] };
+    const team = { id:'t', name:'T', roles:[{name:'reviewer', harnessId:'fake', model:null, mode:'code', effort:'high', instruction:'Review only'}] };
     const [started] = await launchTeam(orch, team, 'inspect', dir, x => x, 'fake:s1');
     await started.done;
     assert.equal(started.link.applied?.model, 'child');
@@ -78,6 +78,15 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     assert.equal(started.link.applied?.config.effort, 'high');
     assert.match(started.link.output ?? '', /Project rules/);
     assert.match(started.link.output ?? '', /Review only/);
+    const restarted = new Orchestrator(second.registry, join(dir, 'data'));
+    const retried = await restarted.retry(started.link.id);
+    await retried.done;
+    assert.equal(retried.link.applied?.model, 'child');
+    assert.equal(retried.link.applied?.mode, 'code');
+    assert.equal(retried.link.applied?.config.effort, 'high');
+    assert.match(retried.link.output ?? '', /Project rules/);
+    assert.match(retried.link.output ?? '', /Review only/);
+    await assert.rejects(restarted.retry('missing'), /not found/);
   } finally {
     first.adapter.stop(); second?.adapter.stop();
     rmSync(dir, { recursive:true, force:true });

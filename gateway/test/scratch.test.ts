@@ -125,6 +125,19 @@ test('profile and team RPCs validate paths and start project sessions', { timeou
     status = (await ok(ws, 'orchestration.get', { taskId: started.links[0].id })).link.status;
   }
   assert.equal(status, 'done');
-  assert.equal((await ok(ws, 'teams.delete', { teamId: team.id })).deleted, true);
+  const retry = await ok(ws, 'orchestration.retry', { linkId: started.links[0].id });
+  assert.equal(retry.link.launchContext.prompt, started.links[0].launchContext.prompt);
   assert.equal((await ok(ws, 'profiles.delete', { profileId: profile.id })).deleted, true);
+  assert.equal((await rpc(ws, 'teams.start', { teamId: team.id, task: 'inspect' })).ok, false);
+  const withoutProfile = await ok(ws, 'teams.start', { teamId: team.id, task: 'inspect', profileId: null });
+  assert.equal(withoutProfile.links[0].launchContext.prelude, undefined);
+  for (const id of [retry.link.id, withoutProfile.links[0].id]) {
+    let state = 'running';
+    for (let i = 0; state === 'running' && i < 100; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      state = (await ok(ws, 'orchestration.get', { taskId: id })).link.status;
+    }
+    assert.equal(state, 'done');
+  }
+  assert.equal((await ok(ws, 'teams.delete', { teamId: team.id })).deleted, true);
 });

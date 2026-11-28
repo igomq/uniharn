@@ -131,6 +131,20 @@ test('delegate runs a subagent in an isolated git worktree and persists the link
     assert.equal(saved.links[0].id, link.id);
     const reloaded = new Orchestrator(registry, join(dir, 'data'));
     assert.equal(reloaded.get(link.id)?.status, 'done');
+    const retry = await reloaded.retry(link.id);
+    await retry.done;
+    assert.ok(retry.link.worktree && retry.link.worktree !== link.worktree);
+    assert.equal(retry.link.launchContext?.cwd, repo);
+    const denied = new Orchestrator(registry, join(dir, 'data'), null, {
+      loadSource: async () => ({ harnessId: 'alpha', session: parent }),
+      check: () => { throw new Error('outside allowed roots'); },
+    });
+    await assert.rejects(denied.retry(link.id), /outside allowed roots/);
+    const legacy = reloaded.get(link.id)!;
+    delete legacy.launchContext;
+    const oldRetry = await reloaded.retry(legacy.id);
+    await oldRetry.done;
+    assert.equal(oldRetry.link.cwd, legacy.cwd);
     await assert.rejects(orchestrator.delegate(`alpha:${parent.sessionId}`, 'beta', '  '), /task is required/);
     await assert.rejects(orchestrator.delegate(null, 'beta', 'x'), /sessionId or cwd is required/);
     const { link: free, done: freeDone } = await orchestrator.delegate(null, 'alpha', 'lint', { cwd: repo });

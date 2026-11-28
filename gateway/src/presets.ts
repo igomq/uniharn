@@ -107,7 +107,6 @@ type StartedRole = Awaited<ReturnType<Orchestrator['delegate']>>;
 
 export async function launchTeam(orchestrator: Orchestrator, team: Team, task: string, cwd: string, checkPath: (cwd: string) => string, parentSessionId: string | null = null, profile?: ProjectProfile, options?: {
   group: DelegationGroup;
-  model?: string;
   onLaunch: (role: TeamRole, started: StartedRole) => void;
 }) {
   const workPath = checkPath(cwd);
@@ -115,7 +114,7 @@ export async function launchTeam(orchestrator: Orchestrator, team: Team, task: s
   const launched = [];
   for (const role of team.roles) {
     try {
-      const started = await orchestrator.delegate(parentSessionId, role.harnessId, task, { cwd: workPath, model: options?.model ?? role.model, mode: role.mode, effort: role.effort, instruction: role.instruction, prelude, subagentModel: profile?.subagentModel, envAllowlist: profile?.envAllowlist, group: options?.group });
+      const started = await orchestrator.delegate(parentSessionId, role.harnessId, task, { cwd: workPath, model: role.model ?? undefined, mode: role.mode, effort: role.effort, instruction: role.instruction, prelude, subagentModel: profile?.subagentModel, envAllowlist: profile?.envAllowlist, group: options?.group });
       launched.push(started);
       options?.onLaunch(role, started);
     } catch (error) {
