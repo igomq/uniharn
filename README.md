@@ -76,6 +76,7 @@ The repository has two packages.
 ### Scheduled tasks
 
 - A task sends one or more prompts to a session right away, after a delay, at a set time, or when you release it from hold.
+- A task runs in an existing session, or in a new session the gateway starts when the task first runs. A new session starts from a profile or team, in a workspace's folder or else the profile's or team's folder, with an optional harness and model.
 - Tasks can wait for other tasks to finish, and fail if one of those fails or is canceled. The editor only offers dependencies that cannot form a loop.
 - A step marked **Confirm first** pauses the task until you confirm it, which suits destructive or expensive steps.
 - Steps can retry with a delay, run under a profile, or be delegated to every role of a team.

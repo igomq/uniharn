@@ -16,14 +16,17 @@
     emptyDraft,
     lastResult,
     logLabel,
+    newSessionFolder,
     normalizeTask,
     progressText,
     scheduleText,
     sortTasks,
     taskActions,
     taskInput,
+    taskSessionId,
     type Task,
     type TaskDraft,
+    type TaskTarget,
     type When
   } from '#lib/scheduler.ts';
   import BackButton from './BackButton.svelte';
@@ -58,11 +61,14 @@
   let online = $derived(conn.status === 'online');
   let all = $derived(ops.tasks.map(normalizeTask));
   let sessionFilter = $derived(route.name === 'tasks' ? (route.id ?? null) : null);
-  let sessionTitle = (id: string) => {
+  let sessionTitle = (id: string | null) => {
+    if (!id) return 'New session';
     const session = app.sessions.find((s) => s.id === id);
     if (session) return session.title || 'New session';
-    return id ? 'Session ' + id.slice(-6) : 'No session';
+    return 'Session ' + id.slice(-6);
   };
+  // A task without a session shows the one the gateway started for it, once there is one.
+  let taskSessionTitle = (t: Task) => (t.sessionId || t.executionSessionId ? sessionTitle(taskSessionId(t)) : 'New session');
   let harnessName = (id: string | undefined) => app.harnesses.find((h) => h.id === id)?.name ?? id ?? '';
 
   type Filter = 'active' | 'attention' | 'finished' | 'all';
@@ -76,7 +82,7 @@
   const needsYou = (t: Task) => t.condition === 'awaiting_confirmation' || t.condition === 'interrupted' || t.condition === 'dependency_failed' || t.condition === 'manual_hold' || t.status === 'failed';
   const finished = (t: Task) => t.status === 'done' || t.status === 'failed' || t.status === 'canceled';
   const matches: Record<Filter, (t: Task) => boolean> = { active: (t) => !finished(t), attention: needsYou, finished, all: () => true };
-  let scoped = $derived(sessionFilter ? all.filter((t) => t.sessionId === sessionFilter) : all);
+  let scoped = $derived(sessionFilter ? all.filter((t) => taskSessionId(t) === sessionFilter) : all);
   let shown = $derived(sortTasks(scoped.filter(matches[filter])));
   let counts = $derived(Object.fromEntries(FILTERS.map((f) => [f.id, scoped.filter(matches[f.id]).length])) as Record<Filter, number>);
 
@@ -127,7 +133,8 @@
 
   function openNew() {
     editingId = null;
-    draft = emptyDraft(sessionFilter ?? app.sessions[0]?.id ?? '');
+    const sessionId = sessionFilter ?? app.sessions[0]?.id ?? '';
+    draft = emptyDraft(sessionId, Date.now(), sessionId ? 'session' : 'new');
     editError = null;
     editOpen = true;
   }
@@ -140,20 +147,44 @@
     editOpen = true;
   }
 
-  let session = $derived(app.sessions.find((s) => s.id === draft.sessionId) ?? null);
+  let newSession = $derived(draft.target === 'new');
+  let session = $derived(newSession ? null : (app.sessions.find((s) => s.id === draft.sessionId) ?? null));
   let sessionHarness = $derived(session?.harnessId ?? (draft.sessionId.includes(':') ? draft.sessionId.slice(0, draft.sessionId.indexOf(':')) : 'devin'));
-  // The gateway refuses a profile or team whose folder or harness differs from the session's.
-  let profileChoices = $derived(ops.profiles.filter((p) => !session?.cwd || (p.cwd === session.cwd && p.harnessId === sessionHarness)));
+  let draftProfile = $derived(ops.profiles.find((p) => p.id === draft.profile) ?? null);
+  // A new session runs on the picked harness, or the profile's.
+  let newHarness = $derived(draft.harness || draftProfile?.harnessId || '');
+  let workspace = $derived(app.workspaces.find((w) => w.workspaceId === draft.workspaceId) ?? null);
+  let folder = $derived(newSession ? newSessionFolder(draft, app.workspaces, ops.profiles, ops.teams) : '');
+  // The gateway refuses a profile or team whose folder or harness differs from the session's, and a profile
+  // tied to another workspace than the task's.
+  let profileChoices = $derived(
+    ops.profiles.filter((p) =>
+      newSession ? !workspace || !p.workspaceId || p.workspaceId === workspace.workspaceId : !session?.cwd || (p.cwd === session.cwd && p.harnessId === sessionHarness)
+    )
+  );
   let teamChoices = $derived(ops.teams.filter((t) => !session?.cwd || !t.cwd || t.cwd === session.cwd));
-  let models = $derived(app.harnesses.find((h) => h.id === sessionHarness)?.models ?? []);
+  let models = $derived(app.harnesses.find((h) => h.id === (newSession ? newHarness : sessionHarness))?.models ?? []);
   let blocked = $derived(cyclicChoices(all, editingId));
   let dependencyChoices = $derived(all.filter((t) => !blocked.has(t.id) && t.id !== editingId));
-  let problem = $derived(draftProblem(draft, now));
+  let problem = $derived(draftProblem(draft, now, folder));
 
   function pickSession(id: string) {
     draft.sessionId = id;
+    draft.workspaceId = '';
     draft.profile = '';
     draft.team = '';
+    draft.model = '';
+  }
+  function pickTarget(target: TaskTarget) {
+    draft.target = target;
+    draft.workspaceId = '';
+    draft.harness = '';
+    draft.profile = '';
+    draft.team = '';
+    draft.model = '';
+  }
+  function pickHarness(id: string) {
+    draft.harness = id;
     draft.model = '';
   }
   function toggleDependency(id: string, on: boolean) {
@@ -195,7 +226,7 @@
       {#if sessionFilter}<small>{sessionTitle(sessionFilter)}</small>{/if}
     </div>
     <button class="iconbtn glass" onclick={() => load()} disabled={loading || !online} aria-label="Refresh" title="Refresh"><Icon name="refresh" /></button>
-    <button class="iconbtn glass" onclick={openNew} disabled={!online || !!loadError || !app.sessions.length} aria-label="New task" title="New task"><Icon name="plus" /></button>
+    <button class="iconbtn glass" onclick={openNew} disabled={!online || !!loadError} aria-label="New task" title="New task"><Icon name="plus" /></button>
   </header>
   <main class="scroller">
     <div class="column">
@@ -221,8 +252,8 @@
             <p>No {FILTERS.find((f) => f.id === filter)?.label.toLowerCase()} tasks.</p>
           {:else}
             <h2>No tasks yet</h2>
-            <p>A task sends one or more prompts to a session now, later or after other tasks finish. Steps that need your confirmation stop and wait.</p>
-            <button class="btn primary" onclick={openNew} disabled={!online || !app.sessions.length}><Icon name="plus" size={18} /> New task</button>
+            <p>A task sends one or more prompts to a session, or to a new session started from a profile or team, now, later or after other tasks finish. Steps that need your confirmation stop and wait.</p>
+            <button class="btn primary" onclick={openNew} disabled={!online}><Icon name="plus" size={18} /> New task</button>
           {/if}
         </div>
       {:else}
@@ -232,7 +263,7 @@
               <span class="dot {tone(t)}"></span>
               <span class="ttext">
                 <b>{t.title}</b>
-                <small>{progressText(t, now)}{#if !sessionFilter} · {sessionTitle(t.sessionId)}{/if}</small>
+                <small>{progressText(t, now)}{#if !sessionFilter} · {taskSessionTitle(t)}{/if}</small>
               </span>
               <span class="tstatus" class:warn={needsYou(t)}>{t.condition && t.status !== 'running' ? CONDITION_LABEL[t.condition] : STATUS_LABEL[t.status]}</span>
             </button>
@@ -278,12 +309,15 @@
       {/if}
       {#if can.edit}<button class="btn" onclick={() => openEdit(t)} disabled={!online}><Icon name="edit" size={16} /> Edit</button>{/if}
       <button class="btn" onclick={() => openEdit(t, true)} disabled={!online}><Icon name="copy" size={16} /> Duplicate</button>
-      <button class="btn" onclick={() => ((detailOpen = false), go('#/s/' + encodeURIComponent(t.sessionId)))}><Icon name="external" size={16} /> Session</button>
+      {#if taskSessionId(t)}
+        <button class="btn" onclick={() => ((detailOpen = false), go('#/s/' + encodeURIComponent(taskSessionId(t) ?? '')))}><Icon name="external" size={16} /> Session</button>
+      {/if}
     </div>
 
     <div class="label">Details</div>
     <div class="card kvs">
-      <div class="kv"><span>Session</span><b>{sessionTitle(t.sessionId)}</b></div>
+      <div class="kv"><span>Session</span><b>{taskSessionTitle(t)}{#if !t.sessionId && !t.executionSessionId}{' · starts when the task runs'}{/if}</b></div>
+      {#if t.workspaceId}<div class="kv"><span>Workspace</span><b>{app.workspaces.find((w) => w.workspaceId === t.workspaceId)?.name ?? 'Deleted workspace'}</b></div>{/if}
       {#if t.harness}<div class="kv"><span>Harness</span><b>{shortHarnessName(harnessName(t.harness))}</b></div>{/if}
       {#if t.model}<div class="kv"><span>Model</span><b>{t.model}</b></div>{/if}
       {#if t.profile}<div class="kv"><span>Profile</span><b>{ops.profiles.find((p) => p.id === t.profile)?.name ?? 'Deleted profile'}</b></div>{/if}
@@ -353,15 +387,42 @@
       <span>Title</span>
       <input bind:value={draft.title} placeholder="Nightly dependency update" autocomplete="off" />
     </label>
-    <label class="field">
-      <span>Session</span>
-      <select value={draft.sessionId} onchange={(e) => pickSession(e.currentTarget.value)}>
-        {#if !draft.sessionId}<option value="">Pick a session</option>{/if}
-        {#each app.sessions as s (s.id)}<option value={s.id}>{s.title || 'New session'} · {shortHarnessName(harnessName(s.harnessId ?? 'devin'))}</option>{/each}
-        {#if draft.sessionId && !session}<option value={draft.sessionId}>{sessionTitle(draft.sessionId)}</option>{/if}
-      </select>
-      <small>Steps run one after another in this session, never while it is busy.</small>
-    </label>
+    <div class="field">
+      <span>Runs in</span>
+      <div class="seg two" role="radiogroup" aria-label="Runs in">
+        <button type="button" role="radio" aria-checked={!newSession} class:on={!newSession} onclick={() => pickTarget('session')}>Existing session</button>
+        <button type="button" role="radio" aria-checked={newSession} class:on={newSession} onclick={() => pickTarget('new')}>New session</button>
+      </div>
+    </div>
+    {#if newSession}
+      <label class="field">
+        <span>Workspace</span>
+        <select bind:value={draft.workspaceId}>
+          <option value="">None: the profile's or team's folder</option>
+          {#each app.workspaces as w (w.workspaceId)}<option value={w.workspaceId}>{w.name}</option>{/each}
+          {#if draft.workspaceId && !workspace}<option value={draft.workspaceId}>Deleted workspace</option>{/if}
+        </select>
+        <small>{folder ? 'Starts in ' + folder + '.' : 'Pick a workspace, or a profile or team with a folder.'} The session is started when the task first runs.</small>
+      </label>
+      <label class="field">
+        <span>Harness</span>
+        <select value={draft.harness} onchange={(e) => pickHarness(e.currentTarget.value)}>
+          <option value="">{draftProfile ? "Profile's harness" : 'Default'}</option>
+          {#each app.harnesses.filter((h) => h.enabled !== false) as h (h.id)}<option value={h.id}>{shortHarnessName(h.name)}</option>{/each}
+          {#if draft.harness && !app.harnesses.some((h) => h.id === draft.harness)}<option value={draft.harness}>{draft.harness}</option>{/if}
+        </select>
+      </label>
+    {:else}
+      <label class="field">
+        <span>Session</span>
+        <select value={draft.sessionId} onchange={(e) => pickSession(e.currentTarget.value)}>
+          {#if !draft.sessionId}<option value="">Pick a session</option>{/if}
+          {#each app.sessions as s (s.id)}<option value={s.id}>{s.title || 'New session'} · {shortHarnessName(harnessName(s.harnessId ?? 'devin'))}</option>{/each}
+          {#if draft.sessionId && !session}<option value={draft.sessionId}>{sessionTitle(draft.sessionId)}</option>{/if}
+        </select>
+        <small>Steps run one after another in this session, never while it is busy.</small>
+      </label>
+    {/if}
 
     <div class="field">
       <span>Steps</span>
@@ -421,15 +482,15 @@
       <span>Model</span>
       {#if models.length}
         <select bind:value={draft.model}>
-          <option value="">Session's model</option>
+          <option value="">{newSession ? 'Default model' : "Session's model"}</option>
           {#each models as m (m.id)}<option value={m.id}>{m.name}</option>{/each}
           {#if draft.model && !models.some((m) => m.id === draft.model)}<option value={draft.model}>{draft.model}</option>{/if}
         </select>
       {:else}
-        <input bind:value={draft.model} placeholder="Session's model" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        <input bind:value={draft.model} placeholder={newSession ? 'Default model' : "Session's model"} autocapitalize="off" autocorrect="off" spellcheck="false" />
       {/if}
     </label>
-    {#if profileChoices.length || draft.profile}
+    {#if newSession || profileChoices.length || draft.profile}
       <label class="field">
         <span>Profile</span>
         <select bind:value={draft.profile}>
@@ -437,14 +498,14 @@
           {#each profileChoices as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
           {#if draft.profile && !profileChoices.some((p) => p.id === draft.profile)}<option value={draft.profile}>{ops.profiles.find((p) => p.id === draft.profile)?.name ?? 'Deleted profile'}</option>{/if}
         </select>
-        <small>Adds the profile's instructions to every step. Only profiles for this session's folder and harness are offered.</small>
+        <small>{newSession ? "The new session starts with the profile's folder, harness and instructions." : "Adds the profile's instructions to every step. Only profiles for this session's folder and harness are offered."}</small>
       </label>
     {/if}
-    {#if teamChoices.length || draft.team}
+    {#if newSession || teamChoices.length || draft.team}
       <label class="field">
         <span>Team</span>
         <select bind:value={draft.team}>
-          <option value="">None: the session runs each step</option>
+          <option value="">{newSession ? 'None: the new session runs each step' : 'None: the session runs each step'}</option>
           {#each teamChoices as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
           {#if draft.team && !teamChoices.some((t) => t.id === draft.team)}<option value={draft.team}>{ops.teams.find((t) => t.id === draft.team)?.name ?? 'Deleted team'}</option>{/if}
         </select>
@@ -748,6 +809,9 @@
     font-size: 14px;
     font-weight: 500;
     color: var(--text-2);
+  }
+  .seg.two {
+    grid-template-columns: repeat(2, 1fr);
   }
   .seg button.on {
     background: var(--bg-elev2);

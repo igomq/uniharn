@@ -1,6 +1,7 @@
 // Scheduled tasks as the Tasks screen reads and edits them. The gateway (gateway/src/scheduler.ts) owns the
 // state machine; these helpers normalize its rows, describe them and turn the editor form into create/update input.
 import type { Json } from './types.ts';
+import { teamFolder, type Profile, type Team } from './operations.ts';
 
 export const TASK_STATUSES = ['pending', 'scheduled', 'running', 'done', 'failed', 'canceled'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
@@ -26,7 +27,10 @@ export interface TaskLog {
 export interface Task {
   id: string;
   title: string;
-  sessionId: string;
+  /** The session every step runs in, or null when the gateway starts a new session for the task. */
+  sessionId: string | null;
+  /** The session the gateway started for a task without one, once it exists. */
+  executionSessionId: string | null;
   workspaceId: string | null;
   harness: string | null;
   model: string | null;
@@ -82,7 +86,8 @@ const LOG_LABEL: Record<string, string> = {
   target_busy: 'Session busy, waiting',
   dependencies_ready: 'Dependencies done',
   dependency_wait: 'Waiting for dependencies',
-  dependency_failed: 'Dependency failed'
+  dependency_failed: 'Dependency failed',
+  session_created: 'Session started'
 };
 
 export function logLabel(event: string) {
@@ -106,7 +111,8 @@ export function normalizeTask(raw: Json): Task {
   return {
     id: String(raw?.id ?? ''),
     title: text(raw?.title) ?? 'Untitled task',
-    sessionId: text(raw?.sessionId) ?? '',
+    sessionId: text(raw?.sessionId),
+    executionSessionId: text(raw?.executionSessionId),
     workspaceId: text(raw?.workspaceId),
     harness: text(raw?.harness),
     model: text(raw?.model),
@@ -247,12 +253,25 @@ export function dependents(tasks: Task[], taskId: string) {
   return tasks.filter((t) => t.dependencyIds.includes(taskId));
 }
 
+/** The session a task runs in or has started, if there is one yet. */
+export function taskSessionId(task: Pick<Task, 'sessionId' | 'executionSessionId'>) {
+  return task.sessionId ?? task.executionSessionId;
+}
+
 export type When = Schedule['type'];
+
+/** Run the steps in a session that exists, or let the gateway start a new one from a profile or team. */
+export type TaskTarget = 'session' | 'new';
 
 /** The editor form. Text fields stay strings; empty means "not set". */
 export interface TaskDraft {
   title: string;
+  target: TaskTarget;
   sessionId: string;
+  /** A workspace whose folder the new session starts in. Kept, but not editable, for an existing session. */
+  workspaceId: string;
+  /** The new session's harness; empty means the profile's. */
+  harness: string;
   model: string;
   profile: string;
   team: string;
@@ -274,10 +293,13 @@ export function localInputValue(ms: number) {
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
 
-export function emptyDraft(sessionId = '', now = Date.now()): TaskDraft {
+export function emptyDraft(sessionId = '', now = Date.now(), target: TaskTarget = 'session'): TaskDraft {
   return {
     title: '',
+    target,
     sessionId,
+    workspaceId: '',
+    harness: '',
     model: '',
     profile: '',
     team: '',
@@ -295,7 +317,10 @@ export function emptyDraft(sessionId = '', now = Date.now()): TaskDraft {
 export function draftFromTask(task: Task, now = Date.now()): TaskDraft {
   return {
     title: task.title,
-    sessionId: task.sessionId,
+    target: task.sessionId ? 'session' : 'new',
+    sessionId: task.sessionId ?? '',
+    workspaceId: task.workspaceId ?? '',
+    harness: task.sessionId ? '' : (task.harness ?? ''),
     model: task.model ?? '',
     profile: task.profile ?? '',
     team: task.team ?? '',
@@ -309,10 +334,28 @@ export function draftFromTask(task: Task, now = Date.now()): TaskDraft {
   };
 }
 
-/** Why the form cannot be saved yet, or null. */
-export function draftProblem(draft: TaskDraft, now = Date.now()): string | null {
+/**
+ * The folder a new session starts in: the workspace's, then the profile's, then the team's (its own folder or
+ * its profile's). Empty when none of them has one.
+ */
+export function newSessionFolder(
+  draft: Pick<TaskDraft, 'workspaceId' | 'profile' | 'team'>,
+  workspaces: { workspaceId: string; cwd: string }[],
+  profiles: Profile[],
+  teams: Team[]
+) {
+  const workspace = workspaces.find((w) => w.workspaceId === draft.workspaceId);
+  const profile = profiles.find((p) => p.id === draft.profile);
+  const team = teams.find((t) => t.id === draft.team);
+  return workspace?.cwd || profile?.cwd || (team ? teamFolder(team, profiles) : '');
+}
+
+/** Why the form cannot be saved yet, or null. `folder` is where a new session would start (see newSessionFolder). */
+export function draftProblem(draft: TaskDraft, now = Date.now(), folder = ''): string | null {
   if (!draft.title.trim()) return 'Give the task a title.';
-  if (!draft.sessionId) return 'Pick the session the task runs in.';
+  if (draft.target === 'session' && !draft.sessionId) return 'Pick the session the task runs in.';
+  if (draft.target === 'new' && !draft.profile && !draft.team) return 'Pick the profile or team the new session starts from.';
+  if (draft.target === 'new' && !folder) return 'Pick a workspace, or a profile or team with a folder.';
   if (!draft.steps.length || draft.steps.some((s) => !s.prompt.trim())) return 'Every step needs a prompt.';
   if (draft.when === 'delay' && !(draft.delayMinutes >= 1)) return 'The delay must be at least one minute.';
   if (draft.when === 'at') {
@@ -325,16 +368,19 @@ export function draftProblem(draft: TaskDraft, now = Date.now()): string | null 
 
 /**
  * scheduler.create / scheduler.update input. Cleared choices are sent as null so an update removes them
- * (the gateway merges the patch over the stored task). The harness is the selected session's.
+ * (the gateway merges the patch over the stored task). For an existing session the harness is the session's;
+ * for a new session it is the one picked, or null for the profile's, and the session id is null.
  */
 export function taskInput(draft: TaskDraft, sessionHarness: string | null) {
   let schedule: Schedule = { type: draft.when } as Schedule;
   if (draft.when === 'delay') schedule = { type: 'delay', delayMs: Math.round(draft.delayMinutes * 60000) };
   if (draft.when === 'at') schedule = { type: 'at', at: new Date(draft.at).getTime() };
+  const newSession = draft.target === 'new';
   return {
     title: draft.title.trim(),
-    sessionId: draft.sessionId,
-    harness: sessionHarness,
+    sessionId: newSession ? null : draft.sessionId,
+    workspaceId: draft.workspaceId || null,
+    harness: newSession ? draft.harness || null : sessionHarness,
     model: draft.model || null,
     profile: draft.profile || null,
     team: draft.team || null,

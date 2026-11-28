@@ -45,7 +45,8 @@ export type TeamInput = Omit<Team, 'id'>;
 
 export type ScheduledTaskStatus = 'pending' | 'scheduled' | 'running' | 'done' | 'failed' | 'canceled';
 /** The fields the store and shared screens read; the scheduled tasks screen owns the rest of the shape. */
-export type ScheduledTask = { id: string; title: string; sessionId: string; status: ScheduledTaskStatus; updatedAt: number } & Record<string, Json>;
+/** `sessionId` is null for a task that starts a new session. */
+export type ScheduledTask = { id: string; title: string; sessionId: string | null; status: ScheduledTaskStatus; updatedAt: number } & Record<string, Json>;
 
 export interface OperationsState {
   profiles: Profile[];
